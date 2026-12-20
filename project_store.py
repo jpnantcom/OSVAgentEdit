@@ -12,7 +12,41 @@ import duckdb
 from edl_model import EDLDocument, EDLSegment, parse_keyframes
 
 
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
+
+
+@dataclass
+class SourceMediaItem:
+    source_uid: str
+    file_path: str
+    clip_id: str = ""
+    media_format: str = ""
+    duration_sec: float | None = None
+    speech_duration_sec: float = 0.0
+    silence_duration_sec: float = 0.0
+    has_audio: bool = False
+    status: str = "pending"
+    error_text: str = ""
+    contact_card: dict[str, Any] = field(default_factory=dict)
+    updated_at: str = ""
+
+    @property
+    def filename(self) -> str:
+        return Path(self.file_path).name
+
+    def apply_contact_card(self, card: dict[str, Any]) -> None:
+        self.contact_card = card
+        self.clip_id = str(card.get("clip_id") or Path(self.file_path).stem)
+        self.media_format = str(card.get("format") or Path(self.file_path).suffix.upper().lstrip("."))
+        dur = card.get("duration_sec")
+        self.duration_sec = float(dur) if dur is not None else None
+        self.speech_duration_sec = float(card.get("speech_duration_sec") or 0.0)
+        self.silence_duration_sec = float(card.get("silence_duration_sec") or 0.0)
+        self.has_audio = bool(card.get("has_audio"))
+        err = card.get("asr_error") or card.get("audio_error") or ""
+        self.error_text = str(err)
+        self.status = "error" if (err and not card.get("events")) else ("ready_warn" if err else "ready")
+        self.updated_at = datetime.now(timezone.utc).isoformat()
 
 
 @dataclass
@@ -20,6 +54,7 @@ class ProjectDocument:
     name: str = "Untitled Project"
     path: Path | None = None
     edls: list[EDLDocument] = field(default_factory=list)
+    sources: list[SourceMediaItem] = field(default_factory=list)
 
     @property
     def total_duration_sec(self) -> float:
@@ -76,6 +111,28 @@ class ProjectDocument:
         if 0 <= edl_idx < len(self.edls):
             del self.edls[edl_idx]
 
+    def add_source(self, file_path: str | Path) -> tuple[SourceMediaItem, bool]:
+        resolved = str(Path(file_path).resolve())
+        norm = resolved.lower()
+        for existing in self.sources:
+            if str(Path(existing.file_path).resolve()).lower() == norm:
+                return existing, False
+        p = Path(resolved)
+        item = SourceMediaItem(
+            source_uid=f"src_{uuid.uuid4().hex[:10]}",
+            file_path=resolved,
+            clip_id=p.stem,
+            media_format="360" if p.suffix.lower() == ".osv" else p.suffix.upper().lstrip("."),
+            status="pending",
+            updated_at=datetime.now(timezone.utc).isoformat(),
+        )
+        self.sources.append(item)
+        return item, True
+
+    def remove_source(self, idx: int) -> None:
+        if 0 <= idx < len(self.sources):
+            del self.sources[idx]
+
 
 def _ensure_schema(con: duckdb.DuckDBPyConnection) -> None:
     con.execute(
@@ -125,6 +182,25 @@ def _ensure_schema(con: duckdb.DuckDBPyConnection) -> None:
         );
         """
     )
+    con.execute(
+        """
+        CREATE TABLE IF NOT EXISTS source_media (
+            source_uid VARCHAR PRIMARY KEY,
+            order_index INTEGER NOT NULL,
+            file_path VARCHAR NOT NULL,
+            clip_id VARCHAR,
+            media_format VARCHAR,
+            duration_sec DOUBLE,
+            speech_duration_sec DOUBLE,
+            silence_duration_sec DOUBLE,
+            has_audio BOOLEAN,
+            status VARCHAR,
+            error_text VARCHAR,
+            contact_card_json VARCHAR,
+            updated_at VARCHAR
+        );
+        """
+    )
 
 
 def save_project(project: ProjectDocument, db_path: str | Path) -> Path:
@@ -137,6 +213,7 @@ def save_project(project: ProjectDocument, db_path: str | Path) -> Path:
         try:
             con.execute("DELETE FROM edl_sections")
             con.execute("DELETE FROM edls")
+            con.execute("DELETE FROM source_media")
             con.execute("DELETE FROM project_meta")
 
             meta_rows = [
@@ -145,6 +222,41 @@ def save_project(project: ProjectDocument, db_path: str | Path) -> Path:
                 ("updated_at", datetime.now(timezone.utc).isoformat()),
             ]
             con.executemany("INSERT INTO project_meta (key, value) VALUES (?, ?)", meta_rows)
+
+            src_rows: list[tuple[Any, ...]] = []
+            for idx, src in enumerate(project.sources):
+                if not src.source_uid:
+                    src.source_uid = f"src_{uuid.uuid4().hex[:10]}"
+                src_rows.append(
+                    (
+                        src.source_uid,
+                        idx,
+                        src.file_path,
+                        src.clip_id or Path(src.file_path).stem,
+                        src.media_format,
+                        float(src.duration_sec) if src.duration_sec is not None else None,
+                        float(src.speech_duration_sec),
+                        float(src.silence_duration_sec),
+                        bool(src.has_audio),
+                        src.status or "pending",
+                        src.error_text or "",
+                        json.dumps(src.contact_card or {}, ensure_ascii=False),
+                        src.updated_at or datetime.now(timezone.utc).isoformat(),
+                    )
+                )
+
+            if src_rows:
+                con.executemany(
+                    """
+                    INSERT INTO source_media (
+                        source_uid, order_index, file_path, clip_id, media_format,
+                        duration_sec, speech_duration_sec, silence_duration_sec,
+                        has_audio, status, error_text, contact_card_json, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    src_rows,
+                )
 
             edl_rows: list[tuple[Any, ...]] = []
             sec_rows: list[tuple[Any, ...]] = []
@@ -243,8 +355,49 @@ def load_project(db_path: str | Path) -> ProjectDocument:
             ORDER BY edl_id ASC, order_index ASC
             """
         ).fetchall()
+        tables = {row[0] for row in con.execute("SHOW TABLES").fetchall()}
+        if "source_media" in tables:
+            src_rows = con.execute(
+                """
+                SELECT source_uid, file_path, clip_id, media_format,
+                       duration_sec, speech_duration_sec, silence_duration_sec,
+                       has_audio, status, error_text, contact_card_json, updated_at
+                FROM source_media
+                ORDER BY order_index ASC
+                """
+            ).fetchall()
+        else:
+            src_rows = []
     finally:
         con.close()
+
+    sources: list[SourceMediaItem] = []
+    for row in src_rows:
+        (
+            source_uid, file_path, clip_id, media_format,
+            duration_sec, speech_duration_sec, silence_duration_sec,
+            has_audio, status, error_text, contact_card_json, updated_at,
+        ) = row
+        try:
+            card = json.loads(contact_card_json) if contact_card_json else {}
+        except Exception:
+            card = {}
+        sources.append(
+            SourceMediaItem(
+                source_uid=str(source_uid or ""),
+                file_path=str(file_path or ""),
+                clip_id=str(clip_id or ""),
+                media_format=str(media_format or ""),
+                duration_sec=float(duration_sec) if duration_sec is not None else None,
+                speech_duration_sec=float(speech_duration_sec or 0.0),
+                silence_duration_sec=float(silence_duration_sec or 0.0),
+                has_audio=bool(has_audio),
+                status=str(status or "pending"),
+                error_text=str(error_text or ""),
+                contact_card=card if isinstance(card, dict) else {},
+                updated_at=str(updated_at or ""),
+            )
+        )
 
     sections_by_edl: dict[str, list[EDLSegment]] = {}
     for row in sec_rows:
@@ -307,4 +460,5 @@ def load_project(db_path: str | Path) -> ProjectDocument:
         name=meta.get("name") or target.stem,
         path=target,
         edls=edls,
+        sources=sources,
     )

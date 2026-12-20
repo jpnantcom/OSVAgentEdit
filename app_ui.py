@@ -2,14 +2,23 @@ from __future__ import annotations
 
 from pathlib import Path
 import sys
+import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from PIL import Image, ImageTk
 
+try:
+    from tkinterdnd2 import DND_FILES
+except ImportError:
+    DND_FILES = None  # type: ignore[assignment]
+
+from contact_card import build_contact_card
 from edl_model import EDLDocument, EDLSegment, load_edl
 from osv_renderer import OpenOSVRenderer, RenderRequest, RenderResult
-from project_store import ProjectDocument, load_project, save_project
+from project_store import ProjectDocument, SourceMediaItem, load_project, save_project
+
+SUPPORTED_MEDIA_EXTS = {".osv", ".mp4", ".mov", ".mkv", ".avi", ".m4v", ".lrf"}
 
 
 BG = "#12141a"
@@ -51,6 +60,9 @@ class OSVAgentEditApp:
         self._updating_controls = False
         self._tree_item_map: dict[str, tuple[int, int]] = {}  # iid -> (edl_idx, sec_idx or -1)
         self._sec_to_iid: dict[tuple[int, int], str] = {}
+        self.selected_src_idx: int = -1
+        self._src_iid_to_idx: dict[str, int] = {}
+        self._analyzing_sources = False
 
         self.renderer = OpenOSVRenderer(on_result=self._on_render_result_bg)
 
@@ -115,6 +127,19 @@ class OSVAgentEditApp:
             relief="flat",
             font=("Segoe UI", 8, "bold"),
         )
+        style.configure("Dark.TNotebook", background=PANEL, borderwidth=0)
+        style.configure(
+            "Dark.TNotebook.Tab",
+            background=CARD,
+            foreground=MUTED,
+            padding=(12, 5),
+            font=("Segoe UI", 9, "bold"),
+        )
+        style.map(
+            "Dark.TNotebook.Tab",
+            background=[("selected", "#2d5f9a")],
+            foreground=[("selected", "#ffffff")],
+        )
 
     def _build_layout(self) -> None:
         # Top toolbar
@@ -148,13 +173,112 @@ class OSVAgentEditApp:
         top_hpane = tk.PanedWindow(main_vpane, orient=tk.HORIZONTAL, bg=BG, sashwidth=6, sashrelief=tk.FLAT, bd=0)
         main_vpane.add(top_hpane, minsize=340, stretch="always")
 
-        # LEFT PANEL — Project EDL Tree
-        left_frame = ttk.Frame(top_hpane, padding=10)
-        top_hpane.add(left_frame, minsize=300, width=380)
+        # LEFT PANEL — Tabbed Sources & EDL
+        left_host = ttk.Frame(top_hpane, padding=6)
+        top_hpane.add(left_host, minsize=340, width=430)
 
-        ttk.Label(left_frame, text="PROJECT / EDL SOURCES", style="Header.TLabel").pack(anchor=tk.W, pady=(0, 4))
         self.project_status_var = tk.StringVar(value="Untitled Project (unsaved)")
-        ttk.Label(left_frame, textvariable=self.project_status_var, style="Muted.TLabel").pack(anchor=tk.W, pady=(0, 8))
+        ttk.Label(left_host, textvariable=self.project_status_var, style="Muted.TLabel").pack(anchor=tk.W, padx=4, pady=(2, 6))
+
+        self.left_notebook = ttk.Notebook(left_host, style="Dark.TNotebook")
+        self.left_notebook.pack(fill=tk.BOTH, expand=True)
+
+        # --- TAB 1: SOURCES (File picker + drag/drop + Whisper contact card) ---
+        src_frame = ttk.Frame(self.left_notebook, padding=8)
+        self.left_notebook.add(src_frame, text="Sources")
+
+        src_btns = ttk.Frame(src_frame)
+        src_btns.pack(fill=tk.X, pady=(0, 6))
+        ttk.Button(src_btns, text="Add Files…", command=self._add_source_files_dialog).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(src_btns, text="Add Folder…", command=self._add_source_folder_dialog).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(src_btns, text="Remove", command=self._remove_selected_source).pack(side=tk.LEFT, padx=(0, 6))
+        self.analyze_btn = ttk.Button(src_btns, text="Analyze (Whisper)", style="Accent.TButton", command=self._analyze_sources_clicked)
+        self.analyze_btn.pack(side=tk.RIGHT)
+
+        dnd_hint = (
+            "Drop .OSV / .MP4 / .MOV files or folders here\n(or click to browse)"
+            if DND_FILES is not None and hasattr(self.root, "drop_target_register")
+            else "Click to browse .OSV / .MP4 / .MOV files\n(install tkinterdnd2 to enable drag & drop)"
+        )
+        self.drop_zone = tk.Label(
+            src_frame,
+            text=dnd_hint,
+            bg=CARD,
+            fg=MUTED,
+            relief=tk.FLAT,
+            highlightthickness=1,
+            highlightbackground=ACCENT if DND_FILES is not None else BORDER,
+            pady=10,
+            cursor="hand2",
+            font=("Segoe UI", 8),
+        )
+        self.drop_zone.pack(fill=tk.X, pady=(0, 6))
+        self.drop_zone.bind("<Button-1>", lambda _e: self._add_source_files_dialog())
+
+        src_tree_container = ttk.Frame(src_frame)
+        src_tree_container.pack(fill=tk.BOTH, expand=True)
+
+        self.src_tree = ttk.Treeview(
+            src_tree_container,
+            style="Dark.Treeview",
+            columns=("dur", "speech", "silence", "status"),
+            show="tree headings",
+            selectmode="extended",
+        )
+        self.src_tree.heading("#0", text="Source File", anchor=tk.W)
+        self.src_tree.heading("dur", text="Dur", anchor=tk.E)
+        self.src_tree.heading("speech", text="Speech", anchor=tk.E)
+        self.src_tree.heading("silence", text="Silence", anchor=tk.E)
+        self.src_tree.heading("status", text="Status", anchor=tk.CENTER)
+        self.src_tree.column("#0", width=165, stretch=True)
+        self.src_tree.column("dur", width=50, anchor=tk.E, stretch=False)
+        self.src_tree.column("speech", width=52, anchor=tk.E, stretch=False)
+        self.src_tree.column("silence", width=52, anchor=tk.E, stretch=False)
+        self.src_tree.column("status", width=66, anchor=tk.CENTER, stretch=False)
+        self.src_tree.tag_configure("ready", foreground="#86efac")
+        self.src_tree.tag_configure("ready_warn", foreground="#fcd34d")
+        self.src_tree.tag_configure("error", foreground="#fca5a5")
+        self.src_tree.tag_configure("analyzing", foreground=ACCENT)
+        self.src_tree.tag_configure("pending", foreground=TEXT)
+
+        src_sb = ttk.Scrollbar(src_tree_container, orient=tk.VERTICAL, command=self.src_tree.yview)
+        self.src_tree.configure(yscrollcommand=src_sb.set)
+        self.src_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        src_sb.pack(side=tk.RIGHT, fill=tk.Y)
+        self.src_tree.bind("<<TreeviewSelect>>", self._on_source_select)
+
+        if DND_FILES is not None and hasattr(self.drop_zone, "drop_target_register"):
+            for widget in (self.drop_zone, self.src_tree):
+                try:
+                    widget.drop_target_register(DND_FILES)
+                    widget.dnd_bind("<<Drop>>", self._on_drop_files)
+                except tk.TclError:
+                    pass
+
+        self.source_status_var = tk.StringVar(value="0 source clip(s)")
+        ttk.Label(src_frame, textvariable=self.source_status_var, style="Muted.TLabel").pack(anchor=tk.W, pady=(6, 3))
+
+        self.src_details_text = tk.Text(
+            src_frame,
+            height=9,
+            wrap=tk.WORD,
+            bg=CARD,
+            fg="#d5deec",
+            borderwidth=0,
+            highlightthickness=1,
+            highlightbackground=BORDER,
+            font=("Consolas", 8),
+            padx=8,
+            pady=6,
+            state=tk.DISABLED,
+        )
+        self.src_details_text.pack(fill=tk.X)
+
+        # --- TAB 2: EDL (Existing EDL Tree & Section details) ---
+        left_frame = ttk.Frame(self.left_notebook, padding=8)
+        self.left_notebook.add(left_frame, text="EDL")
+
+        ttk.Label(left_frame, text="PROJECT / EDL SECTIONS", style="Header.TLabel").pack(anchor=tk.W, pady=(0, 6))
 
         tree_container = ttk.Frame(left_frame)
         tree_container.pack(fill=tk.BOTH, expand=True)
@@ -320,7 +444,7 @@ class OSVAgentEditApp:
     def _update_project_status(self) -> None:
         name = self.project.path.name if self.project.path else f"{self.project.name} (unsaved)"
         self.project_status_var.set(
-            f"{name} · {len(self.project.edls)} EDL(s) · {self.project.total_sections} sections · {self.project.total_duration_sec:.1f}s"
+            f"{name} · {len(self.project.sources)} src · {len(self.project.edls)} EDL(s) · {self.project.total_duration_sec:.1f}s"
         )
 
     def _pick_osvpy_dll(self) -> None:
@@ -347,7 +471,9 @@ class OSVAgentEditApp:
             return
         self.selected_edl_idx = -1
         self.selected_sec_idx = -1
+        self.selected_src_idx = -1
         self.playhead_sec = 0.0
+        self._rebuild_sources_tree()
         self._rebuild_tree()
         self._update_project_status()
         if self.project.edls and self.project.edls[0].segments:
@@ -774,6 +900,228 @@ class OSVAgentEditApp:
     def _fmt_tc(sec: float) -> str:
         m, s = divmod(max(0.0, sec), 60.0)
         return f"{int(m):02d}:{s:06.3f}"
+
+    # ------------------------------------------------------------------
+    # Sources Panel (file picker, drag/drop, Whisper contact card -> DuckDB)
+    # ------------------------------------------------------------------
+    def _add_source_files_dialog(self) -> None:
+        paths = filedialog.askopenfilenames(
+            title="Add Source Video File(s)",
+            filetypes=[
+                ("Video files", "*.osv *.OSV *.mp4 *.MP4 *.mov *.MOV *.mkv *.avi *.m4v *.lrf *.LRF"),
+                ("All files", "*.*"),
+            ],
+        )
+        if paths:
+            self.add_source_paths(list(paths))
+
+    def _add_source_folder_dialog(self) -> None:
+        folder = filedialog.askdirectory(title="Add Source Video Folder")
+        if folder:
+            self.add_source_paths([folder])
+
+    def _on_drop_files(self, event: tk.Event) -> None:
+        raw_data = getattr(event, "data", "") or ""
+        if not raw_data:
+            return
+        try:
+            items = list(self.root.tk.splitlist(raw_data))
+        except tk.TclError:
+            items = [raw_data]
+        self.add_source_paths(items)
+
+    def add_source_paths(self, raw_paths: list[str]) -> None:
+        candidates: list[Path] = []
+        for raw in raw_paths:
+            p = Path(str(raw).strip().strip('"'))
+            if p.is_dir():
+                for child in sorted(p.iterdir()):
+                    if child.is_file() and child.suffix.lower() in SUPPORTED_MEDIA_EXTS:
+                        candidates.append(child)
+            elif p.is_file() and p.suffix.lower() in SUPPORTED_MEDIA_EXTS:
+                candidates.append(p)
+
+        added = 0
+        for p in candidates:
+            _item, is_new = self.project.add_source(p)
+            if is_new:
+                added += 1
+
+        if added:
+            self._rebuild_sources_tree()
+            self._update_project_status()
+            self.left_notebook.select(0)
+            self.source_status_var.set(f"Added {added} file(s) · {len(self.project.sources)} total")
+            self._auto_save_project_quiet()
+        elif not candidates:
+            self.source_status_var.set("No supported video files (.OSV/.MP4/.MOV/.LRF) found")
+
+    def _remove_selected_source(self) -> None:
+        sel = self.src_tree.selection()
+        if not sel:
+            return
+        indices = sorted(
+            {self._src_iid_to_idx[iid] for iid in sel if iid in self._src_iid_to_idx},
+            reverse=True,
+        )
+        if not indices:
+            return
+        for idx in indices:
+            self.project.remove_source(idx)
+        self.selected_src_idx = -1
+        self._rebuild_sources_tree()
+        self._update_project_status()
+        self._set_src_details_text("")
+        self._auto_save_project_quiet()
+
+    def _rebuild_sources_tree(self) -> None:
+        self.src_tree.delete(*self.src_tree.get_children())
+        self._src_iid_to_idx.clear()
+        total_speech = 0.0
+        total_silence = 0.0
+        for idx, src in enumerate(self.project.sources):
+            dur_txt = f"{src.duration_sec:.1f}s" if src.duration_sec is not None else "—"
+            sp_txt = f"{src.speech_duration_sec:.1f}s" if src.contact_card else "—"
+            si_txt = f"{src.silence_duration_sec:.1f}s" if src.contact_card else "—"
+            if src.contact_card:
+                total_speech += src.speech_duration_sec
+                total_silence += src.silence_duration_sec
+            tag = src.status if src.status in ("ready", "ready_warn", "error", "analyzing", "pending") else "pending"
+            iid = self.src_tree.insert(
+                "",
+                tk.END,
+                text=src.filename,
+                values=(dur_txt, sp_txt, si_txt, src.status),
+                tags=(tag,),
+            )
+            self._src_iid_to_idx[iid] = idx
+        self.source_status_var.set(
+            f"{len(self.project.sources)} clip(s) · speech {total_speech:.1f}s · silence {total_silence:.1f}s"
+        )
+
+    def _on_source_select(self, _event: tk.Event) -> None:
+        sel = self.src_tree.selection()
+        if not sel:
+            return
+        idx = self._src_iid_to_idx.get(sel[0], -1)
+        if 0 <= idx < len(self.project.sources):
+            self.selected_src_idx = idx
+            self._show_source_details(self.project.sources[idx])
+
+    def _set_src_details_text(self, content: str) -> None:
+        self.src_details_text.configure(state=tk.NORMAL)
+        self.src_details_text.delete("1.0", tk.END)
+        if content:
+            self.src_details_text.insert("1.0", content)
+        self.src_details_text.configure(state=tk.DISABLED)
+
+    def _show_source_details(self, src: SourceMediaItem) -> None:
+        lines = [
+            f"File: {src.filename}",
+            f"Path: {src.file_path}",
+        ]
+        if not src.contact_card:
+            lines.append("Status: pending — click 'Analyze (Whisper)' to extract contact card JSON.")
+            self._set_src_details_text("\n".join(lines))
+            return
+
+        card = src.contact_card
+        dur = card.get("duration_sec")
+        lines.append(
+            f"Format: {card.get('format', '?')} | Dur: {dur if dur is not None else '?'}s | "
+            f"Speech: {card.get('speech_duration_sec', 0.0):.2f}s | "
+            f"Silence: {card.get('silence_duration_sec', 0.0):.2f}s"
+        )
+        if card.get("whisper_model"):
+            lines.append(f"Model: {card.get('whisper_model')}")
+        if src.error_text:
+            lines.append(f"Note/Err: {src.error_text}")
+        events = card.get("events") or []
+        if events:
+            lines.append(f"--- Events ({len(events)}) ---")
+            for ev in events:
+                kind = str(ev.get("kind", "")).upper()
+                s = float(ev.get("start_sec", 0.0))
+                e = float(ev.get("end_sec", 0.0))
+                d = float(ev.get("duration_sec", 0.0))
+                if kind == "SPEECH":
+                    txt = str(ev.get("transcript_clean") or ev.get("transcript_raw") or "").strip()
+                    lines.append(f"[{s:06.2f}-{e:06.2f} {d:.1f}s] SPEECH  {txt}")
+                else:
+                    lines.append(f"[{s:06.2f}-{e:06.2f} {d:.1f}s] SILENCE")
+        self._set_src_details_text("\n".join(lines))
+
+    def _analyze_sources_clicked(self) -> None:
+        if self._analyzing_sources:
+            return
+        if not self.project.sources:
+            self.source_status_var.set("Add source files first")
+            return
+        sel = self.src_tree.selection()
+        if sel:
+            targets = sorted({self._src_iid_to_idx[iid] for iid in sel if iid in self._src_iid_to_idx})
+        else:
+            targets = [i for i, s in enumerate(self.project.sources) if s.status != "ready"]
+            if not targets:
+                targets = list(range(len(self.project.sources)))
+        if not targets:
+            return
+
+        self._analyzing_sources = True
+        self.analyze_btn.configure(state=tk.DISABLED)
+        work = [(i, self.project.sources[i].file_path) for i in targets if 0 <= i < len(self.project.sources)]
+        for i, _p in work:
+            self.project.sources[i].status = "analyzing"
+        self._rebuild_sources_tree()
+
+        thread = threading.Thread(target=self._analyze_worker, args=(work,), daemon=True)
+        thread.start()
+
+    def _analyze_worker(self, work: list[tuple[int, str]]) -> None:
+        for pos, (idx, file_path) in enumerate(work, start=1):
+            name = Path(file_path).name
+
+            def on_prog(msg: str, _pos: int = pos, _n: int = len(work)) -> None:
+                self.root.after(0, lambda m=msg, p=_pos, n=_n: self.source_status_var.set(f"[{p}/{n}] {m}"))
+
+            try:
+                card = build_contact_card(file_path, run_whisper=True, on_progress=on_prog)
+                self.root.after(0, lambda i=idx, c=card: self._on_source_analyzed(i, c, None))
+            except Exception as exc:
+                self.root.after(0, lambda i=idx, e=str(exc), fn=name: self._on_source_analyzed(i, None, f"{fn}: {e}"))
+        self.root.after(0, self._on_analyze_all_done)
+
+    def _on_source_analyzed(self, idx: int, card: dict | None, error: str | None) -> None:
+        if not (0 <= idx < len(self.project.sources)):
+            return
+        src = self.project.sources[idx]
+        if card is not None:
+            src.apply_contact_card(card)
+        else:
+            src.status = "error"
+            src.error_text = error or "Unknown error"
+        self._rebuild_sources_tree()
+        if self.selected_src_idx == idx:
+            self._show_source_details(src)
+
+    def _on_analyze_all_done(self) -> None:
+        self._analyzing_sources = False
+        self.analyze_btn.configure(state=tk.NORMAL)
+        self._rebuild_sources_tree()
+        self._update_project_status()
+        if self.project.path is not None:
+            self._auto_save_project_quiet()
+            self.render_status_var.set(f"Contact cards saved → {self.project.path.name}")
+        else:
+            self.render_status_var.set("Contact cards ready (Save Project to persist)")
+
+    def _auto_save_project_quiet(self) -> None:
+        if self.project.path is None:
+            return
+        try:
+            save_project(self.project, self.project.path)
+        except Exception as exc:
+            self.source_status_var.set(f"Auto-save failed: {exc}")
 
     def _on_close(self) -> None:
         self.renderer.shutdown()
