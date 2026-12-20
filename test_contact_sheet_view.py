@@ -1,9 +1,27 @@
 import unittest
 
-from contact_sheet_view import _frame_groups_for_event, _visual_rows_for_group
+from contact_sheet_view import _format_event_timestamp, _format_event_title, _frame_groups_for_event, _visual_rows_for_group
 
 
 class FrameRowsForEventTests(unittest.TestCase):
+    def test_event_timestamp_includes_capture_time_and_clip_offset(self):
+        self.assertEqual(
+            _format_event_timestamp(
+                {"capture_date": "2026-12-16", "capture_time": "12:00:00"},
+                2.25,
+            ),
+            "Dec 16, 12:00 (+2.25s)",
+        )
+
+    def test_speech_title_combines_timestamp_and_quoted_dialog(self):
+        self.assertEqual(
+            _format_event_title(
+                {"capture_date": "2026-12-07", "capture_time": "10:06:00"},
+                {"kind": "speech", "start_sec": 24, "transcript_clean": "โชค"},
+            ),
+            'Dec 7, 10:06 (+24s) | Dialog "โชค"',
+        )
+
     def test_silence_is_grouped_into_four_second_blocks_with_one_second_samples(self):
         groups = _frame_groups_for_event({"kind": "silence", "start_sec": 0, "end_sec": 10})
 

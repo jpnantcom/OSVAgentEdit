@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -197,6 +198,63 @@ class EDLDocument:
                 return idx, seg.in_sec + local, seg
             cursor = end
         return None
+
+
+def contact_sheet_to_edl(source_path: str | Path, contact_card: dict[str, Any]) -> EDLDocument:
+    events = contact_card.get("events")
+    if not isinstance(events, list) or not events:
+        raise ValueError("The Contact Sheet has no events to add to the timeline.")
+
+    source = Path(source_path).resolve()
+    clip_id = str(contact_card.get("clip_id") or source.stem)
+    media_format = str(contact_card.get("format") or "").upper()
+    is_360 = media_format == "360" or source.suffix.lower() == ".osv"
+    try:
+        fps = float(contact_card.get("fps") or 50.0)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("The Contact Sheet has an invalid frame rate.") from exc
+    if not math.isfinite(fps) or fps <= 0:
+        raise ValueError("The Contact Sheet has an invalid frame rate.")
+
+    segments: list[EDLSegment] = []
+    for index, event in enumerate(events, start=1):
+        if not isinstance(event, dict):
+            raise ValueError(f"Contact Sheet event {index} is not an object.")
+        kind = str(event.get("kind") or "speech").lower()
+        if kind not in {"speech", "silence"}:
+            raise ValueError(f"Contact Sheet event {index} has unsupported kind '{kind}'.")
+        try:
+            in_sec = float(event.get("start_sec", 0.0))
+            out_sec = float(event.get("end_sec", in_sec))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Contact Sheet event {index} has invalid timing.") from exc
+        if not math.isfinite(in_sec) or not math.isfinite(out_sec) or in_sec < 0 or out_sec <= in_sec:
+            raise ValueError(f"Contact Sheet event {index} has an invalid time range.")
+
+        transcript = str(event.get("transcript_clean") or event.get("transcript_raw") or "").strip()
+        segments.append(
+            EDLSegment(
+                id=f"event_{index}",
+                clip_id=clip_id,
+                source_path=str(source),
+                beat=transcript if kind == "speech" and transcript else ("Dialog" if kind == "speech" else "Silence"),
+                in_sec=in_sec,
+                out_sec=out_sec,
+                fps=fps,
+                is_360=is_360,
+                transcript_cue=transcript if kind == "speech" else "",
+                raw=dict(event),
+            )
+        )
+
+    return EDLDocument(
+        path=source,
+        segments=segments,
+        raw=dict(contact_card),
+        default_fps=fps,
+        schema_kind="edl",
+        name=f"Contact Sheet · {clip_id}",
+    )
 
 
 def _resolve_source_path(source_ref: str, edl_path: Path, media_root: Path | None) -> str:

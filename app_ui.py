@@ -13,7 +13,7 @@ from PIL import Image, ImageTk
 
 from contact_card import build_contact_card
 from contact_sheet_view import ContactSheetView
-from edl_model import EDLDocument, EDLSegment, load_edl
+from edl_model import EDLDocument, EDLSegment, contact_sheet_to_edl, load_edl
 from osv_renderer import OpenOSVRenderer, RenderRequest, RenderResult
 from project_store import (
     ProjectDocument,
@@ -231,6 +231,7 @@ class OSVAgentEditApp:
         self._analysis_step_msg = ""
         self._analysis_stop = False
         self._sources_hovering = False
+        self._active_storyboard_source_idx: int | None = None
         self._last_saved_at: float | None = None
         self._saved_tick_id: str | None = None
 
@@ -421,9 +422,11 @@ class OSVAgentEditApp:
 
         sb_hdr = tk.Frame(sb_panel, bg=M3["surface_container"], padx=14, pady=10)
         sb_hdr.pack(fill=tk.X)
-        tk.Label(sb_hdr, text="STORYBOARD", bg=M3["surface_container"], fg=M3["primary"], font=FONTS["label"]).pack(side=tk.LEFT)
+        self._sb_title_var = tk.StringVar(value="STORYBOARD")
+        tk.Label(sb_hdr, textvariable=self._sb_title_var, bg=M3["surface_container"], fg=M3["primary"], font=FONTS["label"]).pack(side=tk.LEFT)
         self._rm_edl_btn = MaterialButton(sb_hdr, text="Remove", variant="text", height=24, padx=8, bg=M3["surface_container"], command=self._remove_selected_edl)
         self._rm_edl_btn.pack(side=tk.RIGHT)
+        self._sb_back_btn = MaterialButton(sb_hdr, text="↑ Storyboard", variant="text", height=24, padx=8, bg=M3["surface_container"], command=self._show_global_storyboard)
         make_hairline(sb_panel, "h").pack(fill=tk.X)
 
         self._sb_body = tk.Frame(sb_panel, bg=M3["surface"])
@@ -455,6 +458,21 @@ class OSVAgentEditApp:
         tk.Label(self._sb_lock, text="Analyzing Sources", bg=M3["surface"], fg=M3["on_surface"], font=FONTS["title"]).pack(pady=(60, 6))
         self._sb_lock_msg = tk.Label(self._sb_lock, text="Storyboard unlocks once every clip finishes analysis.", bg=M3["surface"], fg=M3["on_surface_muted"], font=FONTS["caption"], wraplength=240, justify=tk.CENTER)
         self._sb_lock_msg.pack()
+
+        self._sb_contact = tk.Frame(self._sb_body, bg=M3["surface"])
+        self._storyboard_contact_sheet = ContactSheetView(self._sb_contact, get_dll_path=lambda: self.renderer.dll_path)
+        self._storyboard_contact_sheet.pack(fill=tk.BOTH, expand=True)
+        self._add_contact_sheet_btn = MaterialButton(
+            self._sb_contact,
+            text="Add To Timeline",
+            variant="filled",
+            height=40,
+            padx=12,
+            bg=M3["surface"],
+            command=self._add_contact_sheet_to_timeline,
+        )
+        self._add_contact_sheet_btn.pack(fill=tk.X, padx=10, pady=(6, 10))
+        self._add_contact_sheet_btn.set_enabled(False)
 
         # --- BOTTOM: TWO-TRACK TIMELINE (Clip Overview + EDL View) ---
         tl_panel = tk.Frame(main_vpane, bg=M3["surface_container"], highlightthickness=1, highlightbackground=M3["outline_variant"])
@@ -528,6 +546,7 @@ class OSVAgentEditApp:
         self._analysis_done = 0
         self._analysis_current_path = ""
         self._analysis_step_msg = ""
+        self._active_storyboard_source_idx = None
         self._set_blocked(False)
         self._working_folder_var.set(self.project.working_folder or "No folder selected")
         self._rebuild_sources_grid()
@@ -536,6 +555,7 @@ class OSVAgentEditApp:
         self._redraw_preview_canvas()
         self._update_project_header()
         self.contact_sheet_view.clear()
+        self._storyboard_contact_sheet.clear()
 
     def _update_project_header(self) -> None:
         self._proj_title_var.set(self.project.name or (self.project.path.stem if self.project.path else "Untitled Project"))
@@ -641,13 +661,17 @@ class OSVAgentEditApp:
         self._rm_edl_btn.set_enabled(not blocked)
         if blocked:
             self._sb_content.pack_forget()
+            self._sb_contact.pack_forget()
             self._sb_lock.pack(fill=tk.BOTH, expand=True)
             self._center_tabs.select("preview", notify=False)
             self.contact_sheet_view.pack_forget()
             self._preview_pane.pack(fill=tk.BOTH, expand=True)
         else:
             self._sb_lock.pack_forget()
-            self._sb_content.pack(fill=tk.BOTH, expand=True)
+            if self._active_storyboard_source_idx is not None and 0 <= self._active_storyboard_source_idx < len(self.project.sources):
+                self._show_storyboard_contact_sheet(self._active_storyboard_source_idx)
+            else:
+                self._show_global_storyboard()
         self._draw_timeline()
         self._redraw_preview_canvas()
 
@@ -732,15 +756,35 @@ class OSVAgentEditApp:
         self.selected_src_idx = idx
         for i, card in self._source_cards.items():
             card.update_state(self.project.sources[i], selected=(i == idx))
+        self._center_tabs.select("preview", notify=True)
+        self._show_storyboard_contact_sheet(idx)
+
+    def _show_storyboard_contact_sheet(self, idx: int) -> None:
+        if not (0 <= idx < len(self.project.sources)):
+            self._show_global_storyboard()
+            return
         src = self.project.sources[idx]
-        if src.contact_card:
-            self._center_tabs.select("contact", notify=False)
-            self._preview_pane.pack_forget()
-            self.contact_sheet_view.pack(fill=tk.BOTH, expand=True)
-            self.contact_sheet_view.show_source(src)
-        elif src.file_path.lower() in self._thumb_images:
-            self._current_image = self._thumb_images[src.file_path.lower()]
-            self._center_tabs.select("preview", notify=True)
+        self._active_storyboard_source_idx = idx
+        self._sb_content.pack_forget()
+        self._sb_lock.pack_forget()
+        self._sb_title_var.set(f"Contact Sheet for {src.clip_id or src.filename}")
+        self._rm_edl_btn.pack_forget()
+        self._sb_back_btn.pack(side=tk.RIGHT)
+        self._sb_contact.pack(fill=tk.BOTH, expand=True)
+        self._storyboard_contact_sheet.show_source(src)
+        events = (src.contact_card or {}).get("events") or []
+        self._add_contact_sheet_btn.set_enabled(bool(events) and not self._analyzing_sources)
+
+    def _show_global_storyboard(self) -> None:
+        if self._analyzing_sources:
+            return
+        self._active_storyboard_source_idx = None
+        self._sb_contact.pack_forget()
+        self._sb_lock.pack_forget()
+        self._sb_title_var.set("STORYBOARD")
+        self._sb_back_btn.pack_forget()
+        self._rm_edl_btn.pack(side=tk.RIGHT)
+        self._sb_content.pack(fill=tk.BOTH, expand=True)
 
     def _reanalyze_selected_source(self) -> None:
         if self._analyzing_sources:
@@ -957,6 +1001,35 @@ class OSVAgentEditApp:
                 save_project(self.project, self.project.path)
             except Exception:
                 pass
+
+    def _add_contact_sheet_to_timeline(self) -> None:
+        idx = self._active_storyboard_source_idx
+        if self._analyzing_sources or idx is None or not (0 <= idx < len(self.project.sources)):
+            return
+        src = self.project.sources[idx]
+        try:
+            doc = contact_sheet_to_edl(src.file_path, src.contact_card)
+        except ValueError as exc:
+            messagebox.showerror("Cannot Add Contact Sheet", str(exc))
+            return
+
+        edl_idx = len(self.project.edls)
+        self.project.add_edl(doc)
+        self.selected_edl_idx = edl_idx
+        self.selected_sec_idx = 0
+        self.playhead_sec = self.project.start_time_for(edl_idx, 0)
+        self._show_global_storyboard()
+        self._rebuild_storyboard_tree()
+        self._select_section(edl_idx, 0, jump_playhead=False)
+        self._draw_timeline()
+        self._update_project_header()
+
+        if self.project.path is not None:
+            try:
+                save_project(self.project, self.project.path)
+                self._mark_saved()
+            except Exception as exc:
+                messagebox.showerror("Save failed", str(exc))
 
     def _remove_selected_edl(self) -> None:
         if self._analyzing_sources or not (0 <= self.selected_edl_idx < len(self.project.edls)):
@@ -1260,5 +1333,6 @@ class OSVAgentEditApp:
     def _on_close(self) -> None:
         self._analysis_stop = True
         self.contact_sheet_view.shutdown()
+        self._storyboard_contact_sheet.shutdown()
         self.renderer.shutdown()
         self.root.destroy()

@@ -2,10 +2,13 @@
 
 Cross-platform desktop multi-EDL project editor and live 360° reframe previewer powered by **OpenOSV** (`osvtool`) and **DuckDB**.
 
+LLM-oriented architecture, UI, data-model, and pipeline documentation is in [`docs/README.md`](docs/README.md).
+
 ## Layout
-- **Left panel (Project Tree):** Displays multiple EDL scripts in a hierarchy (`EDL1` -> sections, `EDL2` -> sections, ...). Add/remove EDLs and click any section to jump to it on the combined timeline.
-- **Right panel (Preview):** Live OpenOSV frame preview with real-time render latency readout, cache status, and interactive `yaw` / `pitch` / `fov` / `stab` controls.
-- **Bottom panel (EDL Timeline):** Proportional section blocks across all EDLs on a shared time ruler with per-EDL color grouping, click-and-drag playhead scrubbing, and frame-step buttons.
+- **Sources:** Browse analyzed clips and select a working folder for recursive ingestion.
+- **Preview:** Live OpenOSV frame preview with interactive `yaw` / `pitch` / `fov` / `stab` controls.
+- **Storyboard:** The project EDL overview switches to a selected source's Contact Sheet. Use **↑ Storyboard** to return to the project overview. **Add To Timeline** copies its dialog and silence events into a new timeline EDL without LLM processing or generated reframe keyframes.
+- **Timeline:** The clip overview and selected EDL slices share a two-track timeline with drag-to-reorder and slice trimming.
 
 ## DuckDB Project Format (`.duckdb`)
 Projects are saved as a DuckDB database containing three tables:

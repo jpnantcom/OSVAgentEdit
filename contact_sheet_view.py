@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from datetime import datetime, timedelta
 from io import BytesIO
 from pathlib import Path
 import subprocess
@@ -19,7 +20,7 @@ from project_store import SourceMediaItem
 
 # Exact palette matched to E:\Osaka2026\ContactSheets\contact_sheet.css
 CS_BG = "#12141a"
-CS_EVENT_BG = "#1b1f29"
+CS_SEPARATOR_BG = "#293244"
 CS_BORDER = "#2b3140"
 CS_CAPTION_BG = "#161a23"
 CS_TEXT = "#f0f4fa"
@@ -83,6 +84,40 @@ def _visual_rows_for_group(kind: str, is_360: bool, sample_times: list[float]) -
     return [[t_sec] for t_sec in sample_times]
 
 
+def _format_event_timestamp(card: dict[str, Any], start_sec: float) -> str:
+    date_text = str(card.get("capture_date") or "")
+    time_text = str(card.get("capture_time") or "")
+    offset = f"+{start_sec:.3f}".rstrip("0").rstrip(".")
+    if date_text and time_text:
+        try:
+            stamp = datetime.strptime(f"{date_text} {time_text}", "%Y-%m-%d %H:%M:%S")
+            stamp += timedelta(seconds=start_sec)
+            return f"{stamp:%b} {stamp.day}, {stamp:%H:%M} ({offset}s)"
+        except ValueError:
+            pass
+    if time_text:
+        try:
+            stamp = datetime.strptime(time_text, "%H:%M:%S") + timedelta(seconds=start_sec)
+            return f"{stamp:%H:%M} ({offset}s)"
+        except ValueError:
+            pass
+    return f"({offset}s)"
+
+
+def _format_event_title(card: dict[str, Any], ev: dict[str, Any]) -> str:
+    start_sec = float(ev.get("start_sec") or 0.0)
+    kind = str(ev.get("kind") or "speech").lower()
+    if kind == "speech":
+        transcript = str(ev.get("transcript_clean") or ev.get("transcript_raw") or "").strip()
+        event_text = f'Dialog "{transcript}"' if transcript else "Dialog"
+        if "possible_asr_repetition_loop" in (ev.get("transcript_flags") or []):
+            event_text += " (ASR loop removed)"
+    else:
+        end_sec = float(ev.get("end_sec") or start_sec)
+        event_text = f"Silence · {start_sec:.3f} – {end_sec:.3f} ({max(0.0, end_sec - start_sec):.1f}s)"
+    return f"{_format_event_timestamp(card, start_sec)} | {event_text}"
+
+
 def _extract_ffmpeg_frame(ffmpeg: str, media_path: Path, t_sec: float, w: int, h: int) -> Image.Image | None:
     cmd = [
         ffmpeg,
@@ -141,22 +176,6 @@ class ContactSheetView(ttk.Frame):
         self._build_ui()
 
     def _build_ui(self) -> None:
-        top_bar = tk.Frame(self, bg=CS_BG, padx=12, pady=6)
-        top_bar.pack(side=tk.TOP, fill=tk.X)
-
-        self._status_var = tk.StringVar(value="Select a clip in Sources to preview its contact sheet")
-        tk.Label(
-            top_bar,
-            textvariable=self._status_var,
-            bg=CS_BG,
-            fg=CS_MUTED,
-            font=("Segoe UI", 8),
-            anchor=tk.W,
-        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
-
-        self._reload_btn = ttk.Button(top_bar, text="Reload Thumbs", command=self._reload_current)
-        self._reload_btn.pack(side=tk.RIGHT)
-
         container = tk.Frame(self, bg=CS_BG)
         container.pack(fill=tk.BOTH, expand=True)
 
@@ -198,8 +217,8 @@ class ContactSheetView(ttk.Frame):
         w = max(200, int(event.width))
         self._canvas.itemconfigure(self._win_id, width=w)
         # Compute 4-column pano tile width accounting for outer padding + card borders + gaps
-        usable = max(280, w - 28 - 24 - 16 - 24)
-        new_tw = max(96, min(260, usable // 4))
+        usable = max(192, w - 28 - 24 - 16 - 24)
+        new_tw = max(48, min(260, usable // 4))
         if abs(new_tw - self._tile_w) >= 12:
             self._tile_w = new_tw
             self._tile_h = max(54, int(round(new_tw / TILE_ASPECT)))
@@ -207,16 +226,11 @@ class ContactSheetView(ttk.Frame):
                 self._render_source_widgets(self._current_source, start_loader=False)
                 self._apply_cached_thumbnails(self._current_source)
 
-    def _reload_current(self) -> None:
-        if self._current_source is not None:
-            self.show_source(self._current_source, force_render=True)
-
     def clear(self) -> None:
         with self._lock:
             self._gen += 1
         self._current_source = None
         self._show_empty_state("Select a source clip to preview its contact sheet.")
-        self._status_var.set("No clip selected")
 
     def shutdown(self) -> None:
         self._stop = True
@@ -242,7 +256,7 @@ class ContactSheetView(ttk.Frame):
         self._photo_refs.clear()
         self._tile_widgets.clear()
 
-    def show_source(self, src: SourceMediaItem, force_render: bool = False) -> None:
+    def show_source(self, src: SourceMediaItem) -> None:
         self._current_source = src
         with self._lock:
             self._gen += 1
@@ -252,17 +266,15 @@ class ContactSheetView(ttk.Frame):
             self._show_empty_state(
                 f"{src.filename}\n\nNot analyzed yet.\nClick 'Analyze (Whisper)' in the Sources tab to generate its contact sheet JSON."
             )
-            self._status_var.set(f"{src.filename} · pending analysis")
             return
 
-        self._render_source_widgets(src, start_loader=True, gen=gen, force_render=force_render)
+        self._render_source_widgets(src, start_loader=True, gen=gen)
 
     def _render_source_widgets(
         self,
         src: SourceMediaItem,
         start_loader: bool = True,
         gen: int | None = None,
-        force_render: bool = False,
     ) -> None:
         self._clear_inner()
         card = src.contact_card
@@ -276,7 +288,8 @@ class ContactSheetView(ttk.Frame):
         folder_name = Path(src.file_path).parent.name
 
         # <h1>
-        title_txt = f"{clip_id} ({fmt}) — Contact Sheet" if fmt else f"{clip_id} — Contact Sheet"
+        title_txt = f"Contact Sheet for {clip_id}"
+        wraplength = max(180, self._tile_w * 4 + 20)
         tk.Label(
             self._inner,
             text=title_txt,
@@ -285,7 +298,7 @@ class ContactSheetView(ttk.Frame):
             font=("Segoe UI", 14, "bold"),
             anchor=tk.W,
             justify=tk.LEFT,
-            wraplength=max(320, self._tile_w * 4 + 40),
+            wraplength=wraplength,
         ).pack(fill=tk.X, pady=(0, 3))
 
         # .muted subtitle
@@ -301,7 +314,7 @@ class ContactSheetView(ttk.Frame):
             font=("Segoe UI", 9),
             anchor=tk.W,
             justify=tk.LEFT,
-            wraplength=max(320, self._tile_w * 4 + 40),
+            wraplength=wraplength,
         ).pack(fill=tk.X, pady=(0, 8))
 
         if src.error_text:
@@ -345,55 +358,22 @@ class ContactSheetView(ttk.Frame):
 
         for ev in events:
             kind = str(ev.get("kind") or "speech").lower()
-            s = float(ev.get("start_sec") or 0.0)
-            e = float(ev.get("end_sec") or s)
-            flags = ev.get("transcript_flags") or []
-            ev_frame = tk.Frame(
-                self._inner,
-                bg=CS_EVENT_BG,
-                highlightthickness=1,
-                highlightbackground=CS_BORDER,
-                padx=10,
-                pady=10,
-            )
-            ev_frame.pack(fill=tk.X, pady=(0, 10))
-
-            if kind == "speech":
-                raw_txt = str(ev.get("transcript_clean") or ev.get("transcript_raw") or "").strip()
-                speech_row = tk.Frame(ev_frame, bg=CS_EVENT_BG)
-                speech_row.pack(fill=tk.X, pady=(0, 8))
-                display_txt = raw_txt if raw_txt else "(speech)"
-                tk.Label(
-                    speech_row,
-                    text=display_txt,
-                    bg=CS_EVENT_BG,
-                    fg=CS_TEXT,
-                    font=("Segoe UI", 11, "bold"),
-                    anchor=tk.W,
-                    justify=tk.LEFT,
-                    wraplength=max(260, self._tile_w * 4 - 20),
-                ).pack(side=tk.LEFT, fill=tk.X, expand=True)
-                if "possible_asr_repetition_loop" in flags:
-                    tk.Label(
-                        speech_row,
-                        text="(ASR loop removed)",
-                        bg=CS_EVENT_BG,
-                        fg=CS_MUTED,
-                        font=("Segoe UI", 8),
-                    ).pack(side=tk.RIGHT, padx=(6, 0))
-            else:
-                tk.Label(
-                    ev_frame,
-                    text=f"Silence · {s:.3f} – {e:.3f} ({max(0.0, e - s):.1f}s)",
-                    bg=CS_EVENT_BG,
-                    fg=CS_MUTED,
-                    font=("Segoe UI", 8),
-                    anchor=tk.W,
-                ).pack(fill=tk.X, pady=(0, 6))
+            separator = tk.Frame(self._inner, bg=CS_SEPARATOR_BG, padx=9, pady=5)
+            separator.pack(fill=tk.X, pady=(3, 2))
+            tk.Label(
+                separator,
+                text=_format_event_title(card, ev),
+                bg=CS_SEPARATOR_BG,
+                fg=CS_ACCENT,
+                font=("Segoe UI", 8, "bold"),
+                anchor=tk.W,
+                justify=tk.LEFT,
+                wraplength=max(300, self._tile_w * 4),
+            ).pack(fill=tk.X)
 
             for label, sample_times in _frame_groups_for_event(ev):
                 pano_card = tk.Frame(
-                    ev_frame,
+                    self._inner,
                     bg=CS_BG,
                     highlightthickness=1,
                     highlightbackground=CS_BORDER,
@@ -466,10 +446,9 @@ class ContactSheetView(ttk.Frame):
 
         if start_loader and jobs:
             cur_gen = self._gen if gen is None else gen
-            self._status_var.set(f"{clip_id} · loading {len(jobs)} frame row(s)…")
             t = threading.Thread(
                 target=self._load_thumbnails_worker,
-                args=(cur_gen, src.file_path, clip_id, is_360, jobs, force_render),
+                args=(cur_gen, src.file_path, clip_id, is_360, jobs),
                 daemon=True,
             )
             t.start()
@@ -507,7 +486,6 @@ class ContactSheetView(ttk.Frame):
         clip_id: str,
         is_360: bool,
         jobs: list[tuple[float, list[int | None]]],
-        force_render: bool,
     ) -> None:
         src_path = Path(file_path)
         clip: OsvClip | None = None
@@ -515,7 +493,6 @@ class ContactSheetView(ttk.Frame):
         video_open_failed = False
         ffmpeg = find_ffmpeg() if not is_360 else None
         dll_path = self._get_dll_path()
-        loaded_count = 0
         fps = 50.0
 
         try:
@@ -529,19 +506,17 @@ class ContactSheetView(ttk.Frame):
                     if self._stop or gen != self._gen:
                         return
                     key = (file_path, ms, yaw)
-                    if not force_render and key in self._thumb_cache:
-                        loaded_count += 1
+                    if key in self._thumb_cache:
                         continue
 
                     img: Image.Image | None = None
                     # 1. Prefer pre-rendered ContactSheets/thumbnail/*.jpg if present on disk
-                    if not force_render:
-                        existing = _find_existing_thumb(src_path, clip_id, t_sec, yaw)
-                        if existing is not None:
-                            try:
-                                img = Image.open(existing).convert("RGB")
-                            except Exception:
-                                img = None
+                    existing = _find_existing_thumb(src_path, clip_id, t_sec, yaw)
+                    if existing is not None:
+                        try:
+                            img = Image.open(existing).convert("RGB")
+                        except Exception:
+                            img = None
 
                     # 2. Otherwise render in-process with osvpy.dll (360 or flat MP4/MOV via HwAccel::Auto)
                     if img is None and is_360 and dll_path and Path(dll_path).is_file() and src_path.is_file():
@@ -577,18 +552,11 @@ class ContactSheetView(ttk.Frame):
 
                     if img is not None:
                         self._remember_thumb(key, img)
-                        loaded_count += 1
                         self.after(
                             0,
                             lambda g=gen, tr=t_rounded, y=yaw, im=img: self._on_tile_ready(g, tr, y, im),
                         )
 
-            self.after(
-                0,
-                lambda g=gen, n=loaded_count, cid=clip_id: self._status_var.set(f"{cid} · {n} thumbnail(s) ready")
-                if g == self._gen
-                else None,
-            )
         finally:
             if clip is not None:
                 try:
