@@ -1,0 +1,954 @@
+from __future__ import annotations
+
+import base64
+from dataclasses import dataclass
+from io import BytesIO
+import json
+import os
+from pathlib import Path
+from typing import Any, Callable
+import urllib.error
+import urllib.request
+
+from PIL import Image, ImageDraw, ImageFont
+
+from contact_sheet_view import YAW_ANGLES, _find_existing_thumb
+from edl_model import EDLDocument, EDLSegment, ReframeKeyframe
+from osv_renderer import discover_osvpy_dll
+from osvpy import OsvClip
+
+
+DEFAULT_GEMINI_MODEL = os.environ.get("GEMINI_MODEL") or "gemini-3.5-flash-lite"
+DEFAULT_ENV_PATH = Path(r"D:\Personal\.env")
+
+
+@dataclass
+class PageArtifact:
+    page_index: int
+    path: Path
+    labels: list[str]
+    size_bytes: int
+
+
+def load_gemini_key(env_path: str | Path | None = None) -> str:
+    """Read GEMINI_KEY from env or D:\\Personal\\.env without logging or echoing it."""
+    for var in ("GEMINI_KEY", "GEMINI_API_KEY"):
+        val = os.environ.get(var, "").strip()
+        if val:
+            return val
+    target = Path(env_path) if env_path else DEFAULT_ENV_PATH
+    if target.is_file():
+        for raw_line in target.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k.strip() in ("GEMINI_KEY", "GEMINI_API_KEY"):
+                val = v.strip().strip('"').strip("'")
+                if val:
+                    return val
+    raise RuntimeError(f"GEMINI_KEY not found in environment or {target}")
+
+
+def _wrap_yaw(deg: float) -> float:
+    return ((float(deg) + 180.0) % 360.0) - 180.0
+
+
+def _angular_delta(a: float, b: float) -> float:
+    return ((b - a) + 180.0) % 360.0 - 180.0
+
+
+def _load_font(size: int) -> ImageFont.ImageFont:
+    for name in ("segoeui.ttf", "tahoma.ttf", "arial.ttf", "DejaVuSans.ttf"):
+        try:
+            return ImageFont.truetype(name, size)
+        except Exception:
+            pass
+    return ImageFont.load_default()
+
+
+def _fetch_yaw_tiles(
+    source_path: Path,
+    clip_id: str,
+    t_sec: float,
+    is_360: bool,
+    clip_holder: dict[str, Any],
+    tile_w: int,
+    tile_h: int,
+) -> list[tuple[int | None, Image.Image]]:
+    yaws: list[int | None] = list(YAW_ANGLES) if is_360 else [None]
+    out: list[tuple[int | None, Image.Image]] = []
+    for yaw in yaws:
+        img: Image.Image | None = None
+        existing = _find_existing_thumb(source_path, clip_id, t_sec, yaw)
+        if existing is not None:
+            try:
+                img = Image.open(existing).convert("RGB")
+            except Exception:
+                img = None
+        if img is None and is_360 and source_path.is_file():
+            clip = clip_holder.get("clip")
+            if clip is None:
+                dll = discover_osvpy_dll()
+                if not dll:
+                    raise RuntimeError("osvpy.dll not found and thumbnail not cached on disk")
+                lrf = source_path.with_suffix(".LRF")
+                media_in = str(lrf if lrf.is_file() else source_path)
+                clip = OsvClip(media_in, color="709", stab="horizon", device="auto", dll_path=Path(dll))
+                clip_holder["clip"] = clip
+                clip_holder["fps"] = float(getattr(clip.info, "fps", 50.0) or 50.0)
+            fps = float(clip_holder.get("fps", 50.0))
+            fidx = max(0, int(round(t_sec * fps)))
+            img = clip.render_image(fidx, tile_w, tile_h, yaw=float(yaw or 0), pitch=0.0, roll=0.0, fov=115.0).convert("RGB")
+        if img is None:
+            img = Image.new("RGB", (tile_w, tile_h), (20, 24, 34))
+        elif img.size != (tile_w, tile_h):
+            img = img.resize((tile_w, tile_h), Image.Resampling.BILINEAR)
+        out.append((yaw, img))
+    return out
+
+
+def _draw_strip(
+    tiles: list[tuple[int | None, Image.Image]],
+    header_text: str,
+    tile_w: int,
+    tile_h: int,
+) -> Image.Image:
+    n = max(1, len(tiles))
+    pad = 4
+    hdr_h = 26
+    total_w = n * tile_w + (n + 1) * pad
+    total_h = hdr_h + tile_h + pad * 2
+    canvas = Image.new("RGB", (total_w, total_h), (18, 20, 26))
+    draw = ImageDraw.Draw(canvas)
+    font_hdr = _load_font(14)
+    font_badge = _load_font(12)
+
+    draw.rectangle([0, 0, total_w, hdr_h], fill=(22, 26, 35))
+    draw.text((8, 5), header_text[:130], fill=(138, 180, 248), font=font_hdr)
+
+    for idx, (yaw, im) in enumerate(tiles):
+        x0 = pad + idx * (tile_w + pad)
+        y0 = hdr_h + pad
+        canvas.paste(im, (x0, y0))
+        if yaw is not None:
+            # Draw subtle ±30° vertical guide ticks and center tick for finer angle estimation
+            for frac, tick_color in ((0.25, (180, 180, 180)), (0.5, (255, 220, 90)), (0.75, (180, 180, 180))):
+                tx = int(round(x0 + tile_w * frac))
+                draw.line([(tx, y0 + tile_h - 8), (tx, y0 + tile_h)], fill=tick_color, width=1)
+            badge = f"yaw {yaw}°"
+            bw = len(badge) * 7 + 10
+            draw.rectangle([x0 + 4, y0 + 4, x0 + 4 + bw, y0 + 22], fill=(0, 0, 0))
+            draw.text((x0 + 9, y0 + 6), badge, fill=(255, 255, 255), font=font_badge)
+    return canvas
+
+
+def _save_pages(
+    strips: list[tuple[str, Image.Image]],
+    out_dir: Path,
+    prefix: str,
+    rows_per_page: int,
+    quality: int = 78,
+) -> list[PageArtifact]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pages: list[PageArtifact] = []
+    for p_idx in range(0, len(strips), rows_per_page):
+        chunk = strips[p_idx : p_idx + rows_per_page]
+        page_no = p_idx // rows_per_page + 1
+        max_w = max(im.width for _lbl, im in chunk)
+        gap = 6
+        total_h = sum(im.height for _lbl, im in chunk) + gap * (len(chunk) + 1)
+        page_img = Image.new("RGB", (max_w, total_h), (12, 14, 20))
+        y = gap
+        labels: list[str] = []
+        for lbl, im in chunk:
+            page_img.paste(im, (0, y))
+            y += im.height + gap
+            labels.append(lbl)
+        out_path = out_dir / f"{prefix}_p{page_no:02d}.jpg"
+        page_img.save(out_path, format="JPEG", quality=quality, optimize=True)
+        pages.append(
+            PageArtifact(
+                page_index=page_no,
+                path=out_path,
+                labels=labels,
+                size_bytes=out_path.stat().st_size,
+            )
+        )
+    return pages
+
+
+def build_pass1_pages(
+    source_path: str | Path,
+    contact_card: dict[str, Any],
+    out_dir: str | Path,
+    *,
+    rows_per_page: int = 5,
+    tile_w: int = 320,
+    tile_h: int = 180,
+) -> list[PageArtifact]:
+    """Render 1 labeled midpoint pano strip per event, packed into compact JPEG pages for Pass 1."""
+    src = Path(source_path)
+    clip_id = str(contact_card.get("clip_id") or src.stem)
+    is_360 = str(contact_card.get("format") or "").upper() == "360" or src.suffix.lower() == ".osv"
+    events = contact_card.get("events") or []
+    clip_holder: dict[str, Any] = {}
+    strips: list[tuple[str, Image.Image]] = []
+    try:
+        for ev in events:
+            ev_no = int(ev.get("event_number") or 0)
+            txt = str(ev.get("transcript_clean") or ev.get("transcript_raw") or "").strip()
+            kind = str(ev.get("kind") or ("speech" if txt else "silence")).upper()
+            s = float(ev.get("start_sec") or 0.0)
+            e = float(ev.get("end_sec") or s)
+            mid = (s + e) / 2.0
+            snippet = f" | {txt[:48]}" if txt else ""
+            header = f"E{ev_no:02d} {kind} {s:.2f}-{e:.2f}s (mid {mid:.2f}s){snippet}"
+            tiles = _fetch_yaw_tiles(src, clip_id, mid, is_360, clip_holder, tile_w, tile_h)
+            strips.append((header, _draw_strip(tiles, header, tile_w, tile_h)))
+    finally:
+        clip = clip_holder.get("clip")
+        if clip is not None:
+            clip.close()
+    return _save_pages(strips, Path(out_dir), f"{clip_id}_pass1", rows_per_page=rows_per_page)
+
+
+def build_segment_page(
+    source_path: str | Path,
+    clip_id: str,
+    is_360: bool,
+    seg_id: str,
+    in_sec: float,
+    out_sec: float,
+    beat: str,
+    out_dir: str | Path,
+    *,
+    num_samples: int = 3,
+    tile_w: int = 320,
+    tile_h: int = 180,
+) -> PageArtifact:
+    """Render 3-5 labeled pano strips inside [in_sec, out_sec] into 1 JPEG page for Pass 2."""
+    src = Path(source_path)
+    dur = max(0.0, out_sec - in_sec)
+    if num_samples <= 1 or dur < 0.2:
+        ts_list = [("Mid", (in_sec + out_sec) / 2.0)]
+    else:
+        names = ["Start", "25%", "Mid", "75%", "End"] if num_samples == 5 else ["Start", "Mid", "End"]
+        ts_list = [
+            (names[i] if i < len(names) else f"S{i}", in_sec + (dur * i) / (num_samples - 1))
+            for i in range(num_samples)
+        ]
+
+    clip_holder: dict[str, Any] = {}
+    strips: list[tuple[str, Image.Image]] = []
+    try:
+        for lbl, t_abs in ts_list:
+            t_rel = max(0.0, t_abs - in_sec)
+            header = f"{seg_id} ({beat}) | {lbl} @ abs {t_abs:.2f}s (t_sec={t_rel:.2f}s)"
+            tiles = _fetch_yaw_tiles(src, clip_id, t_abs, is_360, clip_holder, tile_w, tile_h)
+            strips.append((header, _draw_strip(tiles, header, tile_w, tile_h)))
+    finally:
+        clip = clip_holder.get("clip")
+        if clip is not None:
+            clip.close()
+    pages = _save_pages(strips, Path(out_dir), f"{clip_id}_{seg_id}_pass2", rows_per_page=len(strips))
+    return pages[0]
+
+
+def compact_contact_card_json(contact_card: dict[str, Any]) -> dict[str, Any]:
+    """Strip bulky/redundant fields before sending contact sheet JSON to Vision LLM."""
+    events_out = []
+    for ev in contact_card.get("events") or []:
+        txt = str(ev.get("transcript_clean") or ev.get("transcript_raw") or "").strip()
+        kind = str(ev.get("kind") or ("speech" if txt else "silence"))
+        s = float(ev.get("start_sec") or 0.0)
+        e = float(ev.get("end_sec") or s)
+        events_out.append(
+            {
+                "event_number": ev.get("event_number"),
+                "kind": kind,
+                "start_sec": round(s, 3),
+                "end_sec": round(e, 3),
+                "duration_sec": round(float(ev.get("duration_sec") or max(0.0, e - s)), 3),
+                "transcript": txt,
+            }
+        )
+    return {
+        "clip_id": contact_card.get("clip_id"),
+        "format": contact_card.get("format"),
+        "duration_sec": contact_card.get("duration_sec"),
+        "speech_duration_sec": contact_card.get("speech_duration_sec"),
+        "silence_duration_sec": contact_card.get("silence_duration_sec"),
+        "events": events_out,
+    }
+
+
+def _call_gemini_json(
+    api_key: str,
+    model: str,
+    prompt_text: str,
+    image_paths: list[Path],
+    response_schema: dict[str, Any],
+    timeout_sec: int = 120,
+) -> dict[str, Any]:
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    parts: list[dict[str, Any]] = [{"text": prompt_text}]
+    for p in image_paths:
+        b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+        parts.append({"inline_data": {"mime_type": "image/jpeg", "data": b64}})
+
+    payload = {
+        "contents": [{"role": "user", "parts": parts}],
+        "generationConfig": {
+            "temperature": 0.2,
+            "responseMimeType": "application/json",
+            "responseSchema": response_schema,
+        },
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", "replace")
+        raise RuntimeError(f"Gemini API HTTP {exc.code}: {err_body[:600]}") from exc
+
+    candidates = body.get("candidates") or []
+    if not candidates:
+        raise RuntimeError(f"Gemini returned no candidates: {json.dumps(body)[:400]}")
+    text = candidates[0]["content"]["parts"][0]["text"]
+    return json.loads(text)
+
+
+PASS1_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "summary": {"type": "STRING"},
+        "segments": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "id": {"type": "STRING"},
+                    "event_numbers": {"type": "ARRAY", "items": {"type": "INTEGER"}},
+                    "in_sec": {"type": "NUMBER"},
+                    "out_sec": {"type": "NUMBER"},
+                    "beat": {"type": "STRING"},
+                    "keep_audio": {"type": "STRING"},
+                    "subject_note": {"type": "STRING"},
+                },
+                "required": ["id", "event_numbers", "in_sec", "out_sec", "beat", "keep_audio", "subject_note"],
+            },
+        },
+    },
+    "required": ["summary", "segments"],
+}
+
+PASS2_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "segment_id": {"type": "STRING"},
+        "yaw": {"type": "NUMBER"},
+        "pitch": {"type": "NUMBER"},
+        "fov": {"type": "NUMBER"},
+        "stab": {"type": "STRING"},
+        "note": {"type": "STRING"},
+        "keyframes": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "t_sec": {"type": "NUMBER"},
+                    "yaw": {"type": "NUMBER"},
+                    "pitch": {"type": "NUMBER"},
+                    "fov": {"type": "NUMBER"},
+                    "roll": {"type": "NUMBER"},
+                },
+                "required": ["t_sec", "yaw", "pitch", "fov", "roll"],
+            },
+        },
+    },
+    "required": ["segment_id", "yaw", "pitch", "fov", "stab", "keyframes"],
+}
+
+PASS3_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "segment_id": {"type": "STRING"},
+        "status": {"type": "STRING"},
+        "issue": {"type": "STRING"},
+        "keyframes": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "t_sec": {"type": "NUMBER"},
+                    "yaw": {"type": "NUMBER"},
+                    "pitch": {"type": "NUMBER"},
+                    "fov": {"type": "NUMBER"},
+                    "roll": {"type": "NUMBER"},
+                },
+                "required": ["t_sec", "yaw", "pitch", "fov", "roll"],
+            },
+        },
+    },
+    "required": ["segment_id", "status", "issue", "keyframes"],
+}
+
+
+def run_pass1_segments(
+    api_key: str,
+    model: str,
+    contact_card: dict[str, Any],
+    pages: list[PageArtifact],
+    *,
+    max_segments: int = 5,
+    on_progress: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    if on_progress:
+        on_progress(f"Pass 1: selecting up to {max_segments} segments from {len(pages)} page(s)…")
+    compact = compact_contact_card_json(contact_card)
+    prompt = (
+        "You are a 360-degree travel vlog video editor. Below is the compact contact-sheet JSON "
+        "for one clip, accompanied by labeled composite JPEG pages showing 4 yaw angles "
+        "(0°, 90°, 180°, 270°) at the midpoint of each event.\n\n"
+        f"Pick the strongest {max_segments} or fewer coherent EDL segments covering the best story beats "
+        "(trimming dead silence/filler where appropriate). Use exact timestamps within "
+        f"[0, {compact.get('duration_sec')}]. Set keep_audio to 'original' or 'mute'.\n\n"
+        "Contact-sheet JSON:\n"
+        + json.dumps(compact, ensure_ascii=False)
+    )
+    return _call_gemini_json(api_key, model, prompt, [p.path for p in pages], PASS1_SCHEMA)
+
+
+def run_pass2_reframe(
+    api_key: str,
+    model: str,
+    seg_spec: dict[str, Any],
+    page: PageArtifact,
+    *,
+    on_progress: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    seg_id = str(seg_spec.get("id") or "seg")
+    in_sec = float(seg_spec.get("in_sec") or 0.0)
+    out_sec = float(seg_spec.get("out_sec") or in_sec)
+    dur = max(0.0, out_sec - in_sec)
+    if on_progress:
+        on_progress(f"Pass 2: reframing {seg_id} ({dur:.2f}s)…")
+    prompt = (
+        f"You are reframing a 360-degree video segment '{seg_id}' ({dur:.2f}s long, "
+        f"abs {in_sec:.2f}–{out_sec:.2f}s). Beat: {seg_spec.get('beat')}. "
+        f"Subject focus: {seg_spec.get('subject_note')}.\n\n"
+        "The attached JPEG page shows horizontal 4-yaw panoramic strips (yaw 0°, 90°, 180°, 270°) "
+        "with subtle ±30° sub-ticks (25%, 50%, 75%) inside each tile so you can interpolate yaw "
+        "precisely between the 90° cardinal views.\n\n"
+        "Choose a smooth, watchable camera framing: set yaw in [-180, 180], pitch in [-90, 90], "
+        "fov in [70, 125], stab='horizon', and 2 to 3 keyframes using t_sec RELATIVE to segment "
+        f"in_sec (0.0 to {dur:.2f}). Avoid whip-pans (> 90 deg/sec)."
+    )
+    return _call_gemini_json(api_key, model, prompt, [page.path], PASS2_SCHEMA)
+
+
+def _sanitize_keyframes(
+    raw_keyframes: list[dict[str, Any]],
+    seg_dur: float,
+    default_yaw: float,
+    default_pitch: float,
+    default_fov: float,
+) -> tuple[list[ReframeKeyframe], list[str]]:
+    kfs: list[ReframeKeyframe] = []
+    for rk in sorted(raw_keyframes or [], key=lambda x: float(x.get("t_sec", 0.0))):
+        t_rel = max(0.0, min(seg_dur, float(rk.get("t_sec", 0.0))))
+        ky = _wrap_yaw(float(rk.get("yaw", default_yaw)))
+        kp = max(-90.0, min(90.0, float(rk.get("pitch", default_pitch))))
+        kf = max(50.0, min(140.0, float(rk.get("fov", default_fov))))
+        kr = max(-45.0, min(45.0, float(rk.get("roll", 0.0))))
+        if kfs and abs(t_rel - kfs[-1].t_sec) < 0.05:
+            kfs[-1] = ReframeKeyframe(t_sec=t_rel, yaw=ky, pitch=kp, fov=kf, roll=kr)
+        else:
+            kfs.append(ReframeKeyframe(t_sec=t_rel, yaw=ky, pitch=kp, fov=kf, roll=kr))
+
+    warnings: list[str] = []
+    for k0, k1 in zip(kfs, kfs[1:]):
+        dt = k1.t_sec - k0.t_sec
+        if dt > 1e-3:
+            speed = abs(_angular_delta(k0.yaw, k1.yaw)) / dt
+            if speed > 90.0:
+                warnings.append(f"whip_pan:{speed:.0f}deg/s")
+    return kfs, warnings
+
+
+def _ensure_osv_clip(source_path: Path, clip_holder: dict[str, Any]) -> tuple[OsvClip, float]:
+    clip = clip_holder.get("clip")
+    if clip is None:
+        dll = discover_osvpy_dll()
+        if not dll:
+            raise RuntimeError("osvpy.dll not found for Pass 3 preview_reframe rendering")
+        lrf = source_path.with_suffix(".LRF")
+        media_in = str(lrf if lrf.is_file() else source_path)
+        clip = OsvClip(media_in, color="709", stab="horizon", device="auto", dll_path=Path(dll))
+        clip_holder["clip"] = clip
+        clip_holder["fps"] = float(getattr(clip.info, "fps", 50.0) or 50.0)
+    return clip, float(clip_holder.get("fps", 50.0))
+
+
+def build_preview_reframe_page(
+    source_path: str | Path,
+    seg: EDLSegment,
+    clip_holder: dict[str, Any],
+    out_dir: str | Path,
+    tag: str,
+    *,
+    num_samples: int = 4,
+    tile_w: int = 384,
+    tile_h: int = 216,
+    ref_tile_w: int = 240,
+    ref_tile_h: int = 135,
+    quality: int = 82,
+) -> PageArtifact:
+    """Render actual reframed perspective crops for a segment plus a 360° reference strip."""
+    src = Path(source_path)
+    seg_dur = max(0.0, float(seg.out_sec) - float(seg.in_sec))
+    clip, fps = _ensure_osv_clip(src, clip_holder)
+
+    if num_samples <= 1 or seg_dur < 0.2:
+        rel_times = [seg_dur / 2.0]
+    else:
+        rel_times = [(seg_dur * i) / (num_samples - 1) for i in range(num_samples)]
+
+    cols = 2 if len(rel_times) > 1 else 1
+    rows = (len(rel_times) + cols - 1) // cols
+    pad = 6
+    hdr_h = 28
+    grid_w = cols * tile_w + (cols + 1) * pad
+    grid_h = hdr_h + rows * tile_h + (rows + 1) * pad
+
+    mid_abs = float(seg.in_sec) + seg_dur / 2.0
+    ref_tiles = _fetch_yaw_tiles(src, seg.clip_id, mid_abs, True, clip_holder, ref_tile_w, ref_tile_h)
+    ref_strip = _draw_strip(
+        ref_tiles,
+        f"360° MIDPOINT REFERENCE @ abs {mid_abs:.2f}s (yaw 0°, 90°, 180°, 270° with ±30° ticks)",
+        ref_tile_w,
+        ref_tile_h,
+    )
+
+    canvas_w = max(grid_w, ref_strip.width)
+    canvas_h = grid_h + 8 + ref_strip.height
+    canvas = Image.new("RGB", (canvas_w, canvas_h), (12, 14, 20))
+    draw = ImageDraw.Draw(canvas)
+    font_hdr = _load_font(15)
+    font_hud = _load_font(13)
+
+    draw.rectangle([0, 0, canvas_w, hdr_h], fill=(22, 26, 35))
+    draw.text(
+        (10, 5),
+        f"{seg.id} [{tag}] preview_reframe | {seg.in_sec:.2f}-{seg.out_sec:.2f}s ({seg_dur:.2f}s) | {seg.beat[:70]}",
+        fill=(138, 180, 248),
+        font=font_hdr,
+    )
+
+    x_off = (canvas_w - grid_w) // 2
+    for idx, t_rel in enumerate(rel_times):
+        t_abs = float(seg.in_sec) + t_rel
+        y, p, r, f = seg.sample_reframe(t_rel)
+        fidx = max(0, int(round(t_abs * fps)))
+        tile = clip.render_image(fidx, tile_w, tile_h, yaw=y, pitch=p, roll=r, fov=f).convert("RGB")
+
+        col = idx % cols
+        row = idx // cols
+        x0 = x_off + pad + col * (tile_w + pad)
+        y0 = hdr_h + pad + row * (tile_h + pad)
+        canvas.paste(tile, (x0, y0))
+
+        cx, cy = x0 + tile_w // 2, y0 + tile_h // 2
+        draw.line([(cx - 8, cy), (cx + 8, cy)], fill=(255, 220, 90), width=1)
+        draw.line([(cx, cy - 8), (cx, cy + 8)], fill=(255, 220, 90), width=1)
+
+        hud = f"t={t_rel:.2f}s | yaw={y:.0f}° p={p:.0f}° fov={f:.0f}°"
+        bw = len(hud) * 7 + 12
+        draw.rectangle([x0 + 4, y0 + 4, x0 + 4 + bw, y0 + 24], fill=(0, 0, 0))
+        draw.text((x0 + 9, y0 + 6), hud, fill=(255, 255, 255), font=font_hud)
+
+    ref_x = (canvas_w - ref_strip.width) // 2
+    canvas.paste(ref_strip, (ref_x, grid_h + 4))
+
+    out_path = Path(out_dir) / f"{seg.clip_id}_{seg.id}_{tag}.jpg"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(out_path, format="JPEG", quality=quality, optimize=True)
+    return PageArtifact(
+        page_index=1,
+        path=out_path,
+        labels=[f"{seg.id}:{tag}"],
+        size_bytes=out_path.stat().st_size,
+    )
+
+
+def run_pass3_refine(
+    api_key: str,
+    model: str,
+    seg: EDLSegment,
+    preview_page: PageArtifact,
+    *,
+    iter_idx: int = 1,
+    on_progress: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    seg_dur = max(0.0, float(seg.out_sec) - float(seg.in_sec))
+    if on_progress:
+        on_progress(f"Pass 3 (iter {iter_idx}): reviewing {seg.id} preview_reframe…")
+    cur_kfs = [k.to_dict() for k in seg.keyframes]
+    prompt = (
+        f"You are reviewing the actual reframed perspective crops for 360-degree segment '{seg.id}' "
+        f"({seg_dur:.2f}s long, abs {seg.in_sec:.2f}–{seg.out_sec:.2f}s).\n"
+        f"Beat: {seg.beat}\n"
+        f"Transcript cue: {seg.transcript_cue}\n"
+        f"Current note: {seg.note}\n"
+        f"Current keyframes (t_sec relative to 0.0–{seg_dur:.2f}): {json.dumps(cur_kfs)}\n\n"
+        "The top grid shows the CURRENT reframed perspective output rendered from the 360° video "
+        "at those timestamps (with yellow center crosshair and yaw/pitch/fov HUD). "
+        "The bottom strip shows the 360° reference views (0°, 90°, 180°, 270° with ±30° ticks) at the midpoint.\n\n"
+        "Audit the framing carefully:\n"
+        "1. Subject presence & centering: Is the speaker, statue, airplane, or main subject actually inside the top crops and near the yellow crosshair? If not, locate it in the bottom 360° strip and aim yaw there.\n"
+        "2. Tightness & headroom first: If heads, faces, or subjects feel clipped or vertically tight (especially below fov 95°), WIDEN fov first (e.g., 85° → 95°–110°) before changing pitch.\n"
+        "3. Horizon & pitch: Only change pitch (-90 to 90; +pitch tilts UP, -pitch tilts DOWN) when the subject is still clearly shifted up/down in frame after widening fov. Check `Current note` for prior `P3[iter]` changes and do NOT oscillate pitch back to a value that was already tried and rejected.\n"
+        f"4. Smooth pacing: Use 2 to 4 keyframes across 0.0 to {seg_dur:.2f}s. Avoid whip-pans (> 90 deg/sec).\n\n"
+        "Return status='ok' if the current framing is already strong, or status='needs_adjust' with updated keyframes and a brief issue description explaining what you changed."
+    )
+    return _call_gemini_json(api_key, model, prompt, [preview_page.path], PASS3_SCHEMA)
+
+
+def refine_edl_pass3(
+    source_path: str | Path,
+    edl: EDLDocument,
+    work_dir: str | Path,
+    *,
+    api_key: str,
+    model: str = DEFAULT_GEMINI_MODEL,
+    max_iters: int = 1,
+    num_samples: int = 4,
+    on_progress: Callable[[str], None] | None = None,
+) -> list[dict[str, Any]]:
+    """Run bounded Pass 3 preview_reframe refinement loop on 360° segments."""
+    if max_iters <= 0:
+        return []
+    src = Path(source_path)
+    if not src.is_file():
+        return []
+
+    pass3_dir = Path(work_dir) / "pass3"
+    active_segs = [s for s in edl.segments if s.is_360 and (s.out_sec > s.in_sec)]
+    trace: list[dict[str, Any]] = []
+    clip_holder: dict[str, Any] = {}
+    try:
+        for iter_idx in range(1, max_iters + 1):
+            if not active_segs:
+                break
+            next_active: list[EDLSegment] = []
+            for seg in active_segs:
+                seg_dur = max(0.0, float(seg.out_sec) - float(seg.in_sec))
+                page = build_preview_reframe_page(
+                    src, seg, clip_holder, pass3_dir, f"iter{iter_idx:02d}", num_samples=num_samples
+                )
+                before_kfs = [k.to_dict() for k in seg.keyframes]
+                res = run_pass3_refine(api_key, model, seg, page, iter_idx=iter_idx, on_progress=on_progress)
+                status = str(res.get("status") or "ok").strip().lower()
+                issue = str(res.get("issue") or "").strip()
+                raw_kfs = res.get("keyframes") or []
+
+                entry: dict[str, Any] = {
+                    "segment_id": seg.id,
+                    "iter": iter_idx,
+                    "status": status,
+                    "issue": issue,
+                    "preview_path": str(page.path),
+                    "preview_bytes": page.size_bytes,
+                    "before_keyframes": before_kfs,
+                }
+
+                if status == "needs_adjust" and raw_kfs:
+                    kfs, warnings = _sanitize_keyframes(raw_kfs, seg_dur, seg.yaw, seg.pitch, seg.fov)
+                    if kfs:
+                        seg.keyframes = kfs
+                        seg.yaw = round(kfs[0].yaw, 1)
+                        seg.pitch = round(kfs[0].pitch, 1)
+                        seg.fov = round(kfs[0].fov, 1)
+                        seg.roll = round(kfs[0].roll, 1)
+                        seg.sync_keyframes_to_raw()
+                        tag_note = f"P3[{iter_idx}]: {issue}" if issue else f"P3[{iter_idx}]: adjusted"
+                        if warnings:
+                            tag_note += " | WARN " + ", ".join(warnings)
+                        seg.note = f"{seg.note} | {tag_note}" if seg.note else tag_note
+                        entry["after_keyframes"] = [k.to_dict() for k in kfs]
+                        entry["warnings"] = warnings
+                        if iter_idx == max_iters:
+                            final_page = build_preview_reframe_page(
+                                src, seg, clip_holder, pass3_dir, "final", num_samples=num_samples
+                            )
+                            entry["final_preview_path"] = str(final_page.path)
+                        next_active.append(seg)
+                trace.append(entry)
+            active_segs = next_active
+    finally:
+        clip = clip_holder.get("clip")
+        if clip is not None:
+            clip.close()
+
+    if trace:
+        edl.raw["pipeline"] = "gemini_3pass_v1"
+    return trace
+
+
+def validate_and_to_edl(
+    source_path: str | Path,
+    contact_card: dict[str, Any],
+    pass1_result: dict[str, Any],
+    pass2_results: dict[str, dict[str, Any]],
+    *,
+    default_fps: float = 50.0,
+) -> EDLDocument:
+    """Validate LLM outputs deterministically and convert directly to EDLDocument."""
+    src = Path(source_path)
+    clip_id = str(contact_card.get("clip_id") or src.stem)
+    is_360 = str(contact_card.get("format") or "").upper() == "360" or src.suffix.lower() == ".osv"
+    clip_dur = float(contact_card.get("duration_sec") or 0.0)
+    ev_map = {int(ev["event_number"]): ev for ev in (contact_card.get("events") or []) if "event_number" in ev}
+
+    segments: list[EDLSegment] = []
+    for idx, raw_seg in enumerate(pass1_result.get("segments") or [], start=1):
+        seg_id = str(raw_seg.get("id") or f"seg_{idx:02d}")
+        in_sec = max(0.0, float(raw_seg.get("in_sec") or 0.0))
+        out_sec = float(raw_seg.get("out_sec") or in_sec)
+        if clip_dur > 0:
+            in_sec = min(in_sec, clip_dur)
+            out_sec = min(out_sec, clip_dur)
+        if out_sec <= in_sec:
+            continue
+        seg_dur = out_sec - in_sec
+
+        cues = [
+            str(ev_map[int(n)].get("transcript_clean") or ev_map[int(n)].get("transcript_raw") or "").strip()
+            for n in (raw_seg.get("event_numbers") or [])
+            if int(n) in ev_map
+        ]
+        cue_txt = " ".join(c for c in cues if c)[:160]
+
+        p2 = pass2_results.get(seg_id) or {}
+        yaw = _wrap_yaw(float(p2.get("yaw", 0.0)))
+        pitch = max(-90.0, min(90.0, float(p2.get("pitch", 0.0))))
+        fov = max(50.0, min(140.0, float(p2.get("fov", 115.0))))
+        stab = str(p2.get("stab") or "horizon")
+        if stab not in ("off", "horizon", "full", "smooth", "smooth-horizon"):
+            stab = "horizon"
+
+        kfs, warnings = _sanitize_keyframes(p2.get("keyframes") or [], seg_dur, yaw, pitch, fov)
+
+        note_parts = [str(raw_seg.get("subject_note") or "").strip(), str(p2.get("note") or "").strip()]
+        if warnings:
+            note_parts.append("WARN " + ", ".join(warnings))
+        seg = EDLSegment(
+            id=seg_id,
+            clip_id=clip_id,
+            source_path=str(src),
+            beat=str(raw_seg.get("beat") or seg_id),
+            in_sec=round(in_sec, 3),
+            out_sec=round(out_sec, 3),
+            fps=default_fps,
+            yaw=round(yaw, 1),
+            pitch=round(pitch, 1),
+            roll=0.0,
+            fov=round(fov, 1),
+            stab=stab,
+            keep_audio=str(raw_seg.get("keep_audio") or "original"),
+            transcript_cue=cue_txt,
+            note=" | ".join(p for p in note_parts if p),
+            is_360=is_360,
+            keyframes=kfs,
+            raw={},
+        )
+        seg.sync_keyframes_to_raw()
+        segments.append(seg)
+
+    return EDLDocument(
+        path=None,
+        segments=segments,
+        raw={"summary": pass1_result.get("summary", ""), "source_clip": clip_id, "pipeline": "gemini_2pass_v1"},
+        default_fps=default_fps,
+        schema_kind="edl",
+        name=f"AI_EDL_{clip_id}",
+    )
+
+
+def generate_edl_2pass(
+    source_path: str | Path,
+    contact_card: dict[str, Any],
+    work_dir: str | Path,
+    *,
+    api_key: str | None = None,
+    model: str = DEFAULT_GEMINI_MODEL,
+    max_segments: int = 5,
+    pass1_rows_per_page: int = 5,
+    pass2_samples_per_segment: int = 3,
+    refine_iters: int = 0,
+    refine_model: str | None = None,
+    refine_samples: int = 4,
+    on_progress: Callable[[str], None] | None = None,
+) -> tuple[EDLDocument, dict[str, Any]]:
+    """Run Pass 1 (story/cuts) + Pass 2 (per-segment keyframe reframe) + optional Pass 3 refinement loop."""
+    key = api_key or load_gemini_key()
+    work = Path(work_dir)
+    src = Path(source_path)
+    clip_id = str(contact_card.get("clip_id") or src.stem)
+    is_360 = str(contact_card.get("format") or "").upper() == "360" or src.suffix.lower() == ".osv"
+
+    p1_pages = build_pass1_pages(src, contact_card, work / "pass1", rows_per_page=pass1_rows_per_page)
+    p1_res = run_pass1_segments(key, model, contact_card, p1_pages, max_segments=max_segments, on_progress=on_progress)
+
+    p2_pages: list[PageArtifact] = []
+    p2_results: dict[str, dict[str, Any]] = {}
+    for seg_spec in p1_res.get("segments") or []:
+        seg_id = str(seg_spec.get("id") or "seg")
+        page = build_segment_page(
+            src,
+            clip_id,
+            is_360,
+            seg_id,
+            float(seg_spec.get("in_sec") or 0.0),
+            float(seg_spec.get("out_sec") or 0.0),
+            str(seg_spec.get("beat") or seg_id),
+            work / "pass2",
+            num_samples=pass2_samples_per_segment,
+        )
+        p2_pages.append(page)
+        p2_results[seg_id] = run_pass2_reframe(key, model, seg_spec, page, on_progress=on_progress)
+
+    edl = validate_and_to_edl(src, contact_card, p1_res, p2_results)
+    p3_trace = refine_edl_pass3(
+        src,
+        edl,
+        work,
+        api_key=key,
+        model=refine_model or model,
+        max_iters=refine_iters,
+        num_samples=refine_samples,
+        on_progress=on_progress,
+    )
+    meta = {
+        "model": model,
+        "refine_model": refine_model or model,
+        "pass1_pages": [{"path": str(p.path), "bytes": p.size_bytes, "rows": len(p.labels)} for p in p1_pages],
+        "pass2_pages": [{"path": str(p.path), "bytes": p.size_bytes, "rows": len(p.labels)} for p in p2_pages],
+        "pass3_trace": p3_trace,
+        "pass1_raw": p1_res,
+        "pass2_raw": p2_results,
+    }
+    return edl, meta
+
+
+def _main() -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="2/3-pass Vision LLM EDL generator for OSVAgentEdit")
+    parser.add_argument("source", help="Path to .OSV or .MP4 clip")
+    parser.add_argument("contact_json", help="Path to contact sheet JSON (schema v1 or v2)")
+    parser.add_argument("--work-dir", default=r"D:\Programs\osv_llm_edl_tmp", help="Temp folder on D: for composite JPEG pages")
+    parser.add_argument("--out", default="", help="Output EDL JSON path")
+    parser.add_argument("--model", default=DEFAULT_GEMINI_MODEL, help="Gemini model name")
+    parser.add_argument("--max-segments", type=int, default=5, help="Max EDL segments in Pass 1")
+    parser.add_argument("--refine-iters", type=int, default=1, help="Max Pass 3 preview_reframe refinement iterations (0 to disable)")
+    parser.add_argument("--refine-model", default="", help="Optional override Gemini model for Pass 3 refinement")
+    parser.add_argument("--refine-existing", default="", help="Run Pass 3 refinement directly on an existing AI EDL JSON (skips Pass 1 & 2)")
+    parser.add_argument("--env", default=str(DEFAULT_ENV_PATH), help="Path to .env containing GEMINI_KEY")
+    args = parser.parse_args()
+
+    card = json.loads(Path(args.contact_json).read_text(encoding="utf-8"))
+    api_key = load_gemini_key(args.env)
+
+    if args.refine_existing:
+        from edl_model import load_edl
+
+        existing_path = Path(args.refine_existing)
+        existing_raw = json.loads(existing_path.read_text(encoding="utf-8"))
+        edl = load_edl(existing_path)
+        if not edl.name:
+            edl.name = str(existing_raw.get("name") or "")
+        raw_segs = existing_raw.get("segments") if isinstance(existing_raw.get("segments"), list) else []
+        raw_by_id = {str(r.get("id")): r for r in raw_segs if isinstance(r, dict) and r.get("id") is not None}
+        for s in edl.segments:
+            if not s.source_path:
+                raw_src = raw_by_id.get(s.id, {}).get("source_path")
+                s.source_path = str(raw_src or Path(args.source))
+        p3_trace = refine_edl_pass3(
+            args.source,
+            edl,
+            args.work_dir,
+            api_key=api_key,
+            model=args.refine_model or args.model,
+            max_iters=max(1, args.refine_iters),
+            on_progress=lambda m: print(m, flush=True),
+        )
+        meta = {
+            "pass1_pages": [],
+            "pass2_pages": [],
+            "pass3_trace": p3_trace,
+        }
+    else:
+        edl, meta = generate_edl_2pass(
+            args.source,
+            card,
+            args.work_dir,
+            api_key=api_key,
+            model=args.model,
+            max_segments=args.max_segments,
+            refine_iters=args.refine_iters,
+            refine_model=args.refine_model or None,
+            on_progress=lambda m: print(m, flush=True),
+        )
+
+    out_path = Path(args.out) if args.out else Path(args.work_dir) / f"{card.get('clip_id', 'clip')}_ai_edl.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    doc_payload: dict[str, Any] = {
+        "name": edl.name,
+        "default_fps": edl.default_fps,
+        "summary": edl.raw.get("summary", ""),
+        "pipeline": edl.raw.get("pipeline", "gemini_2pass_v1"),
+        "segments": [
+            {
+                "id": s.id,
+                "clip_id": s.clip_id,
+                "source_path": s.source_path,
+                "beat": s.beat,
+                "in_sec": s.in_sec,
+                "out_sec": s.out_sec,
+                "fps": s.fps,
+                "yaw": s.yaw,
+                "pitch": s.pitch,
+                "roll": s.roll,
+                "fov": s.fov,
+                "stab": s.stab,
+                "keep_audio": s.keep_audio,
+                "transcript_cue": s.transcript_cue,
+                "note": s.note,
+                "is_360": s.is_360,
+                "keyframes": [k.to_dict() for k in s.keyframes],
+            }
+            for s in edl.segments
+        ],
+    }
+    if meta.get("pass3_trace"):
+        doc_payload["pass3_trace"] = meta["pass3_trace"]
+    out_path.write_text(json.dumps(doc_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    adjusted = sum(1 for e in meta.get("pass3_trace", []) if e.get("status") == "needs_adjust")
+    print(f"Saved AI EDL ({len(edl.segments)} segments) -> {out_path}")
+    print(f"Pass 1 pages: {len(meta['pass1_pages'])} | Pass 2 pages: {len(meta['pass2_pages'])} | Pass 3 reviews: {len(meta.get('pass3_trace', []))} (adjusted: {adjusted})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())

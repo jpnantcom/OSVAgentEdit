@@ -222,7 +222,7 @@ def load_edl(path: str | Path) -> EDLDocument:
     edl_path = Path(path).resolve()
     raw = json.loads(edl_path.read_text(encoding="utf-8-sig"))
     defaults = raw.get("render_defaults") or {}
-    default_fps = float(raw.get("fps") or defaults.get("fps") or 50.0)
+    default_fps = float(raw.get("fps") or raw.get("default_fps") or defaults.get("fps") or 50.0)
     top_clip = raw.get("clip") or ""
     media_root_raw = raw.get("media_root")
     media_root = Path(media_root_raw) if media_root_raw else None
@@ -231,7 +231,7 @@ def load_edl(path: str | Path) -> EDLDocument:
     segments: list[EDLSegment] = []
     for idx, item in enumerate(raw.get("segments", []), start=1):
         reframe = item.get("reframe") if isinstance(item.get("reframe"), dict) else {}
-        src_ref = item.get("source_file") or item.get("clip") or top_clip
+        src_ref = item.get("source_file") or item.get("source_path") or item.get("clip") or top_clip
         src_path = _resolve_source_path(str(src_ref), edl_path, media_root)
         clip_id = str(item.get("clip_id") or Path(src_path).stem or f"clip_{idx}")
         seg_id = str(item.get("id") or f"seg{idx}_{item.get('beat', clip_id)}")
