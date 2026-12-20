@@ -554,19 +554,33 @@ def extract_clip_thumbnail(
         except Exception:
             pass
 
-    # 3. Try .LRF proxy or source via osvpy for .OSV
+    # 3. Try .LRF proxy or source via osvpy (OsvClip for .OSV, OsvVideoClip for flat video)
     proxy = src.with_suffix(".LRF")
     media = proxy if proxy.is_file() else src
     img: Image.Image | None = None
-    if src.suffix.lower() == ".osv" and dll_path and Path(dll_path).is_file():
-        try:
-            from osvpy import OsvClip
-            with OsvClip(str(media), dll_path=dll_path) as clip:
-                raw = clip.render_frame(0, width=width, height=height, yaw=180.0, pitch=0.0, roll=0.0, fov=105.0)
-                if raw is not None:
-                    img = raw.convert("RGB")
-        except Exception:
-            img = None
+    if dll_path and Path(dll_path).is_file():
+        dll_p = Path(dll_path)
+        if src.suffix.lower() == ".osv":
+            try:
+                from osvpy import OsvClip
+                with OsvClip(str(media), color="709", stab="horizon", device="auto", dll_path=dll_p) as clip:
+                    raw = clip.render_image(0, width=width, height=height, yaw=180.0, pitch=0.0, roll=0.0, fov=105.0)
+                    if raw is not None:
+                        img = raw.convert("RGB")
+            except Exception:
+                img = None
+        else:
+            try:
+                from osvpy import OsvVideoClip
+                with OsvVideoClip(str(media), dll_path=dll_p) as vclip:
+                    fps = float(getattr(vclip.info, "fps", 30.0) or 30.0)
+                    frame_count = int(getattr(vclip.info, "frame_count", 1) or 1)
+                    fidx = min(max(0, int(round(fps))), max(0, frame_count - 1))
+                    raw = vclip.read_image(fidx, width=width, height=height)
+                    if raw is not None:
+                        img = raw.convert("RGB")
+            except Exception:
+                img = None
 
     # 4. Fallback to ffmpeg frame grab
     if img is None:

@@ -15,7 +15,7 @@ from PIL import Image, ImageDraw, ImageFont
 from contact_sheet_view import YAW_ANGLES, _find_existing_thumb
 from edl_model import EDLDocument, EDLSegment, ReframeKeyframe
 from osv_renderer import discover_osvpy_dll
-from osvpy import OsvClip
+from osvpy import OsvClip, OsvVideoClip
 
 
 DEFAULT_GEMINI_MODEL = os.environ.get("GEMINI_MODEL") or "gemini-3.5-flash-lite"
@@ -86,20 +86,39 @@ def _fetch_yaw_tiles(
                 img = Image.open(existing).convert("RGB")
             except Exception:
                 img = None
-        if img is None and is_360 and source_path.is_file():
-            clip = clip_holder.get("clip")
-            if clip is None:
-                dll = discover_osvpy_dll()
-                if not dll:
-                    raise RuntimeError("osvpy.dll not found and thumbnail not cached on disk")
-                lrf = source_path.with_suffix(".LRF")
-                media_in = str(lrf if lrf.is_file() else source_path)
-                clip = OsvClip(media_in, color="709", stab="horizon", device="auto", dll_path=Path(dll))
-                clip_holder["clip"] = clip
-                clip_holder["fps"] = float(getattr(clip.info, "fps", 50.0) or 50.0)
-            fps = float(clip_holder.get("fps", 50.0))
-            fidx = max(0, int(round(t_sec * fps)))
-            img = clip.render_image(fidx, tile_w, tile_h, yaw=float(yaw or 0), pitch=0.0, roll=0.0, fov=115.0).convert("RGB")
+        if img is None and source_path.is_file():
+            if is_360:
+                clip = clip_holder.get("clip")
+                if clip is None:
+                    dll = discover_osvpy_dll()
+                    if not dll:
+                        raise RuntimeError("osvpy.dll not found and thumbnail not cached on disk")
+                    lrf = source_path.with_suffix(".LRF")
+                    media_in = str(lrf if lrf.is_file() else source_path)
+                    clip = OsvClip(media_in, color="709", stab="horizon", device="auto", dll_path=Path(dll))
+                    clip_holder["clip"] = clip
+                    clip_holder["fps"] = float(getattr(clip.info, "fps", 50.0) or 50.0)
+                fps = float(clip_holder.get("fps", 50.0))
+                fidx = max(0, int(round(t_sec * fps)))
+                img = clip.render_image(fidx, tile_w, tile_h, yaw=float(yaw or 0), pitch=0.0, roll=0.0, fov=115.0).convert("RGB")
+            else:
+                vclip = clip_holder.get("video_clip")
+                if vclip is None:
+                    dll = discover_osvpy_dll()
+                    if not dll:
+                        raise RuntimeError("osvpy.dll not found and thumbnail not cached on disk")
+                    lrf = source_path.with_suffix(".LRF")
+                    media_in = str(lrf if lrf.is_file() else source_path)
+                    vclip = OsvVideoClip(media_in, dll_path=Path(dll))
+                    clip_holder["video_clip"] = vclip
+                    clip_holder["video_fps"] = float(getattr(vclip.info, "fps", 30.0) or 30.0)
+                    clip_holder["video_count"] = int(getattr(vclip.info, "frame_count", 0) or 0)
+                vfps = float(clip_holder.get("video_fps", 30.0))
+                vcount = int(clip_holder.get("video_count", 0))
+                fidx = max(0, int(round(t_sec * vfps)))
+                if vcount > 0:
+                    fidx = min(fidx, vcount - 1)
+                img = vclip.read_image(fidx, width=tile_w, height=tile_h).convert("RGB")
         if img is None:
             img = Image.new("RGB", (tile_w, tile_h), (20, 24, 34))
         elif img.size != (tile_w, tile_h):
@@ -210,6 +229,9 @@ def build_pass1_pages(
         clip = clip_holder.get("clip")
         if clip is not None:
             clip.close()
+        vclip = clip_holder.get("video_clip")
+        if vclip is not None:
+            vclip.close()
     return _save_pages(strips, Path(out_dir), f"{clip_id}_pass1", rows_per_page=rows_per_page)
 
 
@@ -251,6 +273,9 @@ def build_segment_page(
         clip = clip_holder.get("clip")
         if clip is not None:
             clip.close()
+        vclip = clip_holder.get("video_clip")
+        if vclip is not None:
+            vclip.close()
     pages = _save_pages(strips, Path(out_dir), f"{clip_id}_{seg_id}_pass2", rows_per_page=len(strips))
     return pages[0]
 
@@ -812,21 +837,24 @@ def generate_edl_2pass(
 
     p2_pages: list[PageArtifact] = []
     p2_results: dict[str, dict[str, Any]] = {}
-    for seg_spec in p1_res.get("segments") or []:
-        seg_id = str(seg_spec.get("id") or "seg")
-        page = build_segment_page(
-            src,
-            clip_id,
-            is_360,
-            seg_id,
-            float(seg_spec.get("in_sec") or 0.0),
-            float(seg_spec.get("out_sec") or 0.0),
-            str(seg_spec.get("beat") or seg_id),
-            work / "pass2",
-            num_samples=pass2_samples_per_segment,
-        )
-        p2_pages.append(page)
-        p2_results[seg_id] = run_pass2_reframe(key, model, seg_spec, page, on_progress=on_progress)
+    if is_360:
+        for seg_spec in p1_res.get("segments") or []:
+            seg_id = str(seg_spec.get("id") or "seg")
+            page = build_segment_page(
+                src,
+                clip_id,
+                is_360,
+                seg_id,
+                float(seg_spec.get("in_sec") or 0.0),
+                float(seg_spec.get("out_sec") or 0.0),
+                str(seg_spec.get("beat") or seg_id),
+                work / "pass2",
+                num_samples=pass2_samples_per_segment,
+            )
+            p2_pages.append(page)
+            p2_results[seg_id] = run_pass2_reframe(key, model, seg_spec, page, on_progress=on_progress)
+    elif on_progress:
+        on_progress("Flat clip detected — skipping Pass 2 360° reframing.")
 
     edl = validate_and_to_edl(src, contact_card, p1_res, p2_results)
     p3_trace = refine_edl_pass3(
