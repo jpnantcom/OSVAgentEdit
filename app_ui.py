@@ -125,7 +125,7 @@ class OSVAgentEditApp:
         ttk.Button(toolbar, text="Save Project", style="Accent.TButton", command=self._save_project).pack(side=tk.LEFT, padx=(0, 10))
         ttk.Button(toolbar, text="Add EDL…", command=self._add_edl_dialog).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(toolbar, text="Remove EDL", command=self._remove_selected_edl).pack(side=tk.LEFT, padx=(0, 12))
-        ttk.Button(toolbar, text="Set osvtool…", command=self._pick_osvtool).pack(side=tk.LEFT, padx=(0, 12))
+        ttk.Button(toolbar, text="Set osvpy.dll…", command=self._pick_osvpy_dll).pack(side=tk.LEFT, padx=(0, 12))
 
         ttk.Label(toolbar, text="Preview:").pack(side=tk.LEFT, padx=(0, 4))
         self.size_var = tk.StringVar(value="640x360")
@@ -303,10 +303,10 @@ class OSVAgentEditApp:
         var.trace_add("write", lambda *_: val_lbl.configure(text=f"{var.get():.0f}°"))
 
     def _update_tool_status(self) -> None:
-        if self.renderer.osvtool_path and Path(self.renderer.osvtool_path).is_file():
-            self.tool_status_var.set(f"osvtool: {self.renderer.osvtool_path}")
+        if self.renderer.dll_path and Path(self.renderer.dll_path).is_file():
+            self.tool_status_var.set(f"osvpy: {self.renderer.dll_path}")
         else:
-            self.tool_status_var.set("osvtool: NOT FOUND")
+            self.tool_status_var.set("osvpy.dll: NOT FOUND")
 
     def _update_project_status(self) -> None:
         name = self.project.path.name if self.project.path else f"{self.project.name} (unsaved)"
@@ -314,11 +314,11 @@ class OSVAgentEditApp:
             f"{name} · {len(self.project.edls)} EDL(s) · {self.project.total_sections} sections · {self.project.total_duration_sec:.1f}s"
         )
 
-    def _pick_osvtool(self) -> None:
-        ftypes = [("osvtool executable", "osvtool.exe osvtool *")] if sys.platform == "win32" else [("All files", "*")]
-        chosen = filedialog.askopenfilename(title="Select OpenOSV osvtool executable", filetypes=ftypes)
+    def _pick_osvpy_dll(self) -> None:
+        ftypes = [("osvpy native library", "*.dll")] if sys.platform == "win32" else [("Shared library", "*.so *.dylib"), ("All files", "*")]
+        chosen = filedialog.askopenfilename(title="Select OpenOSV osvpy native library", filetypes=ftypes)
         if chosen:
-            self.renderer.set_osvtool(chosen)
+            self.renderer.set_dll_path(chosen)
             self._update_tool_status()
             self._schedule_render(immediate=True)
 
@@ -664,30 +664,30 @@ class OSVAgentEditApp:
             return
         if res.error:
             self.render_status_var.set(f"Error ({res.elapsed_ms:.0f} ms)")
-            self._current_image_path = None
+            self._current_image = None
             self.preview_canvas.delete("all")
             w = max(1, self.preview_canvas.winfo_width())
             h = max(1, self.preview_canvas.winfo_height())
             self.preview_canvas.create_text(w // 2, h // 2, text=res.error, fill="#fca5a5", width=max(100, w - 40), font=("Consolas", 9))
             return
-        if res.image_path:
-            self._current_image_path = res.image_path
+        if res.image is not None:
+            self._current_image = res.image
             tag = "CACHE" if res.cache_hit else "OSV"
             self.render_status_var.set(f"{tag} · {res.elapsed_ms:.0f} ms · {res.backend}")
             self._redraw_preview_image()
 
     def _redraw_preview_image(self) -> None:
-        if not self._current_image_path or not Path(self._current_image_path).is_file():
+        im = getattr(self, "_current_image", None)
+        if im is None:
             return
         cw = max(10, self.preview_canvas.winfo_width())
         ch = max(10, self.preview_canvas.winfo_height())
-        with Image.open(self._current_image_path) as im:
-            iw, ih = im.size
-            scale = min(cw / iw, ch / ih)
-            nw = max(1, int(iw * scale))
-            nh = max(1, int(ih * scale))
-            resized = im.resize((nw, nh), Image.Resampling.BILINEAR)
-            self._photo = ImageTk.PhotoImage(resized)
+        iw, ih = im.size
+        scale = min(cw / iw, ch / ih)
+        nw = max(1, int(iw * scale))
+        nh = max(1, int(ih * scale))
+        resized = im.resize((nw, nh), Image.Resampling.BILINEAR)
+        self._photo = ImageTk.PhotoImage(resized)
         self.preview_canvas.delete("all")
         self.preview_canvas.create_image(cw // 2, ch // 2, image=self._photo, anchor=tk.CENTER)
 
