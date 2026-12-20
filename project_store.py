@@ -9,7 +9,7 @@ import uuid
 
 import duckdb
 
-from edl_model import EDLDocument, EDLSegment
+from edl_model import EDLDocument, EDLSegment, parse_keyframes
 
 
 SCHEMA_VERSION = "1"
@@ -164,6 +164,7 @@ def save_project(project: ProjectDocument, db_path: str | Path) -> Path:
                     )
                 )
                 for sec_idx, seg in enumerate(doc.segments):
+                    seg.sync_keyframes_to_raw()
                     section_uid = f"{doc.edl_id}::{sec_idx:04d}::{seg.id}"
                     sec_rows.append(
                         (
@@ -274,6 +275,11 @@ def load_project(db_path: str | Path) -> ProjectDocument:
                 transcript_cue=str(transcript_cue or ""),
                 note=str(note or ""),
                 is_360=bool(is_360),
+                keyframes=parse_keyframes(
+                    raw_item.get("keyframes", (raw_item.get("reframe") or {}).get("keyframes") if isinstance(raw_item.get("reframe"), dict) else None),
+                    seg_in_sec=float(in_sec or 0.0),
+                    fallback=(float(yaw or 0.0), float(pitch or 0.0), float(fov or 115.0), float(roll or 0.0)),
+                ),
                 raw=raw_item,
             )
         )

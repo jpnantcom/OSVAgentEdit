@@ -6,6 +6,62 @@ from pathlib import Path
 from typing import Any
 
 
+def _lerp_angle_deg(a: float, b: float, t: float) -> float:
+    """Shortest-arc linear interpolation between two angles in degrees."""
+    delta = ((b - a) + 180.0) % 360.0 - 180.0
+    val = a + delta * t
+    return ((val + 180.0) % 360.0) - 180.0
+
+
+@dataclass
+class ReframeKeyframe:
+    t_sec: float  # Seconds relative to segment in_sec
+    yaw: float
+    pitch: float = 0.0
+    fov: float = 115.0
+    roll: float = 0.0
+
+    def to_dict(self) -> dict[str, float]:
+        return {
+            "t_sec": round(float(self.t_sec), 3),
+            "yaw": round(float(self.yaw), 1),
+            "pitch": round(float(self.pitch), 1),
+            "fov": round(float(self.fov), 1),
+            "roll": round(float(self.roll), 1),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any], seg_in_sec: float = 0.0, fallback: tuple[float, float, float, float] = (0.0, 0.0, 115.0, 0.0)) -> "ReframeKeyframe":
+        if "t_sec" in data:
+            t_sec = float(data["t_sec"])
+        elif "t" in data:
+            t_sec = float(data["t"])
+        elif "sec" in data:
+            t_sec = float(data["sec"])
+        elif "time" in data:
+            t_sec = float(data["time"])
+        elif "src_sec" in data:
+            t_sec = float(data["src_sec"]) - seg_in_sec
+        else:
+            t_sec = 0.0
+        fb_yaw, fb_pitch, fb_fov, fb_roll = fallback
+        return cls(
+            t_sec=max(0.0, t_sec),
+            yaw=float(data.get("yaw", data.get("yaw_deg", fb_yaw))),
+            pitch=float(data.get("pitch", data.get("pitch_deg", fb_pitch))),
+            fov=float(data.get("fov", data.get("fov_deg", fb_fov))),
+            roll=float(data.get("roll", data.get("roll_deg", fb_roll))),
+        )
+
+
+def parse_keyframes(raw_list: Any, seg_in_sec: float = 0.0, fallback: tuple[float, float, float, float] = (0.0, 0.0, 115.0, 0.0)) -> list[ReframeKeyframe]:
+    if not isinstance(raw_list, list):
+        return []
+    kfs = [ReframeKeyframe.from_dict(item, seg_in_sec=seg_in_sec, fallback=fallback) for item in raw_list if isinstance(item, dict)]
+    kfs.sort(key=lambda k: k.t_sec)
+    return kfs
+
+
 @dataclass
 class EDLSegment:
     id: str
@@ -24,6 +80,7 @@ class EDLSegment:
     transcript_cue: str = ""
     note: str = ""
     is_360: bool = True
+    keyframes: list[ReframeKeyframe] = field(default_factory=list)
     raw: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -33,6 +90,75 @@ class EDLSegment:
     @property
     def label(self) -> str:
         return self.beat or self.id or self.clip_id
+
+    def sample_reframe(self, local_sec: float) -> tuple[float, float, float, float]:
+        """Return interpolated (yaw, pitch, roll, fov) at segment-relative `local_sec`."""
+        if not self.keyframes:
+            return self.yaw, self.pitch, self.roll, self.fov
+        kfs = sorted(self.keyframes, key=lambda k: k.t_sec)
+        t = max(0.0, min(local_sec, self.duration_sec))
+        if t <= kfs[0].t_sec:
+            k = kfs[0]
+            return k.yaw, k.pitch, k.roll, k.fov
+        if t >= kfs[-1].t_sec:
+            k = kfs[-1]
+            return k.yaw, k.pitch, k.roll, k.fov
+        for k0, k1 in zip(kfs, kfs[1:]):
+            if k0.t_sec <= t <= k1.t_sec:
+                span = k1.t_sec - k0.t_sec
+                if span <= 1e-6:
+                    return k1.yaw, k1.pitch, k1.roll, k1.fov
+                alpha = (t - k0.t_sec) / span
+                return (
+                    _lerp_angle_deg(k0.yaw, k1.yaw, alpha),
+                    k0.pitch + (k1.pitch - k0.pitch) * alpha,
+                    k0.roll + (k1.roll - k0.roll) * alpha,
+                    k0.fov + (k1.fov - k0.fov) * alpha,
+                )
+        k = kfs[-1]
+        return k.yaw, k.pitch, k.roll, k.fov
+
+    def sync_keyframes_to_raw(self) -> None:
+        if self.keyframes:
+            self.keyframes.sort(key=lambda k: k.t_sec)
+            self.raw["keyframes"] = [k.to_dict() for k in self.keyframes]
+        else:
+            self.raw.pop("keyframes", None)
+
+    def set_keyframe(
+        self,
+        local_sec: float,
+        yaw: float,
+        pitch: float,
+        fov: float,
+        roll: float | None = None,
+        tol: float = 0.05,
+    ) -> ReframeKeyframe:
+        t = max(0.0, min(float(local_sec), self.duration_sec))
+        r = self.roll if roll is None else float(roll)
+        for kf in self.keyframes:
+            if abs(kf.t_sec - t) <= tol:
+                kf.yaw = float(yaw)
+                kf.pitch = float(pitch)
+                kf.fov = float(fov)
+                kf.roll = r
+                self.sync_keyframes_to_raw()
+                return kf
+        kf = ReframeKeyframe(t_sec=t, yaw=float(yaw), pitch=float(pitch), fov=float(fov), roll=r)
+        self.keyframes.append(kf)
+        self.sync_keyframes_to_raw()
+        return kf
+
+    def remove_keyframe_near(self, local_sec: float, tol: float = 0.15) -> bool:
+        if not self.keyframes:
+            return False
+        t = max(0.0, min(float(local_sec), self.duration_sec))
+        best_idx = min(range(len(self.keyframes)), key=lambda i: abs(self.keyframes[i].t_sec - t))
+        if abs(self.keyframes[best_idx].t_sec - t) <= tol:
+            del self.keyframes[best_idx]
+            self.sync_keyframes_to_raw()
+            return True
+        return False
 
 
 @dataclass
@@ -84,7 +210,6 @@ def _resolve_source_path(source_ref: str, edl_path: Path, media_root: Path | Non
     candidates = [edl_path.parent / p]
     if media_root is not None:
         candidates.append(media_root / p)
-    # Walk up parent directories looking for relative media path (e.g., E:\Osaka2026\...)
     for parent in list(edl_path.parents)[:4]:
         candidates.append(parent / p)
     for c in candidates:
@@ -123,6 +248,9 @@ def load_edl(path: str | Path) -> EDLDocument:
         fov = float(item.get("fov", reframe.get("fov_deg", defaults.get("fov", 115.0))))
         stab = str(item.get("stab") or reframe.get("stab") or defaults.get("stab") or "horizon")
 
+        raw_kfs = item.get("keyframes", reframe.get("keyframes"))
+        keyframes = parse_keyframes(raw_kfs, seg_in_sec=in_sec, fallback=(yaw, pitch, fov, roll))
+
         segments.append(
             EDLSegment(
                 id=seg_id,
@@ -141,6 +269,7 @@ def load_edl(path: str | Path) -> EDLDocument:
                 transcript_cue=str(item.get("transcript_cue") or item.get("asr_cue") or ""),
                 note=str(item.get("reason") or item.get("note") or ""),
                 is_360=is_360,
+                keyframes=keyframes,
                 raw=item,
             )
         )
@@ -171,6 +300,10 @@ def save_edl(doc: EDLDocument, target_path: str | Path | None = None) -> Path:
             item["roll"] = round(seg.roll, 1)
             item["fov"] = round(seg.fov, 1)
             item["stab"] = seg.stab
+            if seg.keyframes:
+                item["keyframes"] = [k.to_dict() for k in sorted(seg.keyframes, key=lambda k: k.t_sec)]
+            else:
+                item.pop("keyframes", None)
         else:
             ref = dict(item["reframe"]) if isinstance(item.get("reframe"), dict) else {}
             ref["projection"] = ref.get("projection", "360-to-rectilinear")
@@ -179,6 +312,10 @@ def save_edl(doc: EDLDocument, target_path: str | Path | None = None) -> Path:
             ref["roll_deg"] = round(seg.roll, 1)
             ref["fov_deg"] = round(seg.fov, 1)
             ref["stab"] = seg.stab
+            if seg.keyframes:
+                ref["keyframes"] = [k.to_dict() for k in sorted(seg.keyframes, key=lambda k: k.t_sec)]
+            else:
+                ref.pop("keyframes", None)
             item["reframe"] = ref
         new_segments.append(item)
     updated_raw["segments"] = new_segments

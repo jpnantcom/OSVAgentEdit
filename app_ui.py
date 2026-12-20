@@ -236,6 +236,15 @@ class OSVAgentEditApp:
         stab_cb.pack(anchor=tk.W, pady=(4, 0))
         stab_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_reframe_changed())
 
+        kf_col = ttk.Frame(ctrl_frame)
+        kf_col.grid(row=0, column=4, sticky="ew", padx=(10, 0))
+        self.kf_status_var = tk.StringVar(value="KF: Static")
+        ttk.Label(kf_col, textvariable=self.kf_status_var, style="Muted.TLabel").pack(anchor=tk.W)
+        kf_btns = ttk.Frame(kf_col)
+        kf_btns.pack(anchor=tk.W, pady=(3, 0))
+        ttk.Button(kf_btns, text="+ KF", width=5, command=self._add_or_update_keyframe).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(kf_btns, text="- KF", width=5, command=self._remove_keyframe).pack(side=tk.LEFT)
+
         for c in range(3):
             ctrl_frame.columnconfigure(c, weight=1)
 
@@ -434,7 +443,7 @@ class OSVAgentEditApp:
                     edl_iid,
                     tk.END,
                     text=f"{sec_idx + 1}. {seg.label}",
-                    values=(f"{seg.duration_sec:.1f}s  y{seg.yaw:.0f}°",),
+                    values=(f"{seg.duration_sec:.1f}s  y{seg.yaw:.0f}°" + (f" ◆{len(seg.keyframes)}" if seg.keyframes else ""),),
                     tags=("sec_node",),
                 )
                 self._tree_item_map[sec_iid] = (edl_idx, sec_idx)
@@ -485,7 +494,7 @@ class OSVAgentEditApp:
         self.stab_var.set(seg.stab)
         self._updating_controls = False
 
-        self._update_details(edl_idx, doc, seg)
+        self._refresh_kf_ui(doc, seg)
 
         if jump_playhead:
             self.playhead_sec = self.project.start_time_for(edl_idx, sec_idx)
@@ -501,6 +510,9 @@ class OSVAgentEditApp:
         ]
         if seg.transcript_cue:
             lines.append(f"Cue: {seg.transcript_cue}")
+        if seg.keyframes:
+            kf_txt = ", ".join(f"{k.t_sec:.2f}s(y{k.yaw:.0f},p{k.pitch:.0f},f{k.fov:.0f})" for k in sorted(seg.keyframes, key=lambda x: x.t_sec))
+            lines.append(f"Keyframes ({len(seg.keyframes)}): {kf_txt}")
         if seg.note:
             lines.append(f"Note: {seg.note}")
         self.details_text.configure(state=tk.NORMAL)
@@ -508,19 +520,70 @@ class OSVAgentEditApp:
         self.details_text.insert("1.0", "\n".join(lines))
         self.details_text.configure(state=tk.DISABLED)
 
+    def _current_local_sec(self) -> float:
+        hit = self.project.segment_at(self.playhead_sec)
+        if not hit:
+            return 0.0
+        _gidx, _edl_idx, _sec_idx, src_sec, _doc, seg = hit
+        return max(0.0, min(src_sec - seg.in_sec, seg.duration_sec))
+
+    def _refresh_kf_ui(self, doc: EDLDocument, seg: EDLSegment) -> None:
+        if seg.keyframes:
+            self.kf_status_var.set(f"KF: {len(seg.keyframes)} ◆")
+        else:
+            self.kf_status_var.set("KF: Static")
+        iid = self._sec_to_iid.get((self.selected_edl_idx, self.selected_sec_idx))
+        if iid:
+            kf_badge = f" ◆{len(seg.keyframes)}" if seg.keyframes else ""
+            self.tree.item(iid, values=(f"{seg.duration_sec:.1f}s  y{seg.yaw:.0f}°{kf_badge}",))
+        self._update_details(self.selected_edl_idx, doc, seg)
+
+    def _add_or_update_keyframe(self) -> None:
+        cur = self._current_segment()
+        if not cur:
+            return
+        doc, seg = cur
+        local_sec = self._current_local_sec()
+        seg.set_keyframe(local_sec, self.yaw_var.get(), self.pitch_var.get(), self.fov_var.get(), roll=seg.roll)
+        self._refresh_kf_ui(doc, seg)
+        self._draw_timeline()
+        self.render_status_var.set(f"Keyframe saved @ {local_sec:.2f}s")
+
+    def _remove_keyframe(self) -> None:
+        cur = self._current_segment()
+        if not cur:
+            return
+        doc, seg = cur
+        local_sec = self._current_local_sec()
+        if seg.remove_keyframe_near(local_sec):
+            yaw, pitch, _roll, fov = seg.sample_reframe(local_sec)
+            self._updating_controls = True
+            self.yaw_var.set(yaw)
+            self.pitch_var.set(pitch)
+            self.fov_var.set(fov)
+            self._updating_controls = False
+            self._refresh_kf_ui(doc, seg)
+            self._draw_timeline()
+            self._schedule_render(immediate=True)
+        else:
+            self.render_status_var.set("No keyframe near playhead")
+
     def _on_reframe_changed(self) -> None:
         cur = self._current_segment()
         if not cur:
             return
-        _doc, seg = cur
-        seg.yaw = float(self.yaw_var.get())
-        seg.pitch = float(self.pitch_var.get())
-        seg.fov = float(self.fov_var.get())
+        doc, seg = cur
+        yaw = float(self.yaw_var.get())
+        pitch = float(self.pitch_var.get())
+        fov = float(self.fov_var.get())
         seg.stab = str(self.stab_var.get())
-
-        iid = self._sec_to_iid.get((self.selected_edl_idx, self.selected_sec_idx))
-        if iid:
-            self.tree.item(iid, values=(f"{seg.duration_sec:.1f}s  y{seg.yaw:.0f}°",))
+        if seg.keyframes:
+            seg.set_keyframe(self._current_local_sec(), yaw, pitch, fov, roll=seg.roll)
+        else:
+            seg.yaw = yaw
+            seg.pitch = pitch
+            seg.fov = fov
+        self._refresh_kf_ui(doc, seg)
         self._draw_timeline()
         self._schedule_render(immediate=False)
 
@@ -573,8 +636,15 @@ class OSVAgentEditApp:
             width = 2 if is_sel else 1
             c.create_rectangle(x0 + 1, track_top, max(x0 + 3, x1 - 1), track_bot, fill=color, outline=outline, width=width)
             if x1 - x0 > 58:
+                kf_badge = f" ◆{len(seg.keyframes)}" if seg.keyframes else ""
                 c.create_text(x0 + 6, track_top + 16, text=seg.label, anchor=tk.W, fill="#ffffff", font=("Segoe UI", 8, "bold"))
-                c.create_text(x0 + 6, track_top + 32, text=f"{seg.duration_sec:.1f}s | y{seg.yaw:.0f}°", anchor=tk.W, fill="#dce6f5", font=("Consolas", 7))
+                c.create_text(x0 + 6, track_top + 32, text=f"{seg.duration_sec:.1f}s | y{seg.yaw:.0f}°{kf_badge}", anchor=tk.W, fill="#dce6f5", font=("Consolas", 7))
+            if seg.keyframes and seg.duration_sec > 0:
+                ky = track_bot - 12
+                for kf in seg.keyframes:
+                    frac = max(0.0, min(1.0, kf.t_sec / seg.duration_sec))
+                    kx = x0 + frac * (x1 - x0)
+                    c.create_polygon(kx, ky - 5, kx + 5, ky, kx, ky + 5, kx - 5, ky, fill="#facc15", outline="#12141a", width=1)
 
         # Playhead
         px = pad_x + (max(0.0, min(self.playhead_sec, total)) / total) * usable_w
@@ -598,9 +668,16 @@ class OSVAgentEditApp:
         self.playhead_sec = max(0.0, min(sec, total))
         hit = self.project.segment_at(self.playhead_sec)
         if hit:
-            _gidx, edl_idx, sec_idx, _src_sec, _doc, _seg = hit
+            _gidx, edl_idx, sec_idx, src_sec, _doc, seg = hit
             if (edl_idx, sec_idx) != (self.selected_edl_idx, self.selected_sec_idx):
                 self._select_section(edl_idx, sec_idx, jump_playhead=False)
+            if seg.keyframes:
+                yaw, pitch, _roll, fov = seg.sample_reframe(src_sec - seg.in_sec)
+                self._updating_controls = True
+                self.yaw_var.set(yaw)
+                self.pitch_var.set(pitch)
+                self.fov_var.set(fov)
+                self._updating_controls = False
         self._draw_timeline()
         self._schedule_render(immediate=False)
 
@@ -638,14 +715,16 @@ class OSVAgentEditApp:
         )
 
         self._req_id += 1
+        local_sec = max(0.0, min(src_sec - seg.in_sec, seg.duration_sec))
+        yaw, pitch, roll, fov = seg.sample_reframe(local_sec)
         req = RenderRequest(
             request_id=self._req_id,
             source_path=seg.source_path,
             frame_index=frame_idx,
-            yaw=seg.yaw,
-            pitch=seg.pitch,
-            roll=seg.roll,
-            fov=seg.fov,
+            yaw=yaw,
+            pitch=pitch,
+            roll=roll,
+            fov=fov,
             stab=seg.stab,
             size=self.size_var.get(),
             use_proxy=self.use_proxy_var.get(),
