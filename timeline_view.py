@@ -2,7 +2,10 @@ from __future__ import annotations
 
 from pathlib import Path
 import tkinter as tk
+from tkinter import ttk
 from typing import Callable
+
+from PIL import Image, ImageTk
 
 from edl_model import EDLDocument, EDLSegment
 from project_store import ProjectDocument
@@ -11,6 +14,11 @@ from ui_theme import FONTS, M3, TIMELINE_PALETTES, make_hairline
 EDGE_HIT_PX = 7
 MIN_SEG_DUR = 0.2
 PAD_X = 18
+TOP_CARD_WIDTH = 224
+TOP_CARD_HEIGHT = 70
+TOP_CARD_GAP = 8
+TOP_THUMB_SIZE = (88, 50)
+EDL_PIXELS_PER_SECOND = 48.0
 
 
 class DualTrackTimeline(tk.Frame):
@@ -23,6 +31,7 @@ class DualTrackTimeline(tk.Frame):
         self,
         parent: tk.Widget,
         get_project: Callable[[], ProjectDocument],
+        get_thumbnail: Callable[[str], Image.Image | None],
         on_select_edl: Callable[[int], None],
         on_reorder_edl: Callable[[int, int], None],
         on_select_section: Callable[[int, int, float | None], None],
@@ -31,6 +40,7 @@ class DualTrackTimeline(tk.Frame):
     ) -> None:
         super().__init__(parent, bg=M3["surface"])
         self._get_project = get_project
+        self._get_thumbnail = get_thumbnail
         self._on_select_edl = on_select_edl
         self._on_reorder_edl = on_reorder_edl
         self._on_select_section = on_select_section
@@ -44,6 +54,7 @@ class DualTrackTimeline(tk.Frame):
 
         # Top track geometry & drag-reorder state
         self._top_boxes: list[tuple[float, float, int]] = []  # (x0, x1, edl_idx)
+        self._top_photo_cache: dict[str, ImageTk.PhotoImage] = {}
         self._drag_edl_idx: int | None = None
         self._drag_edl_start_x = 0.0
         self._drag_edl_moved = False
@@ -51,10 +62,11 @@ class DualTrackTimeline(tk.Frame):
 
         # Bottom track geometry & drag-trim/extend state
         self._bot_boxes: list[tuple[float, float, int, float, float]] = []  # (x0, x1, sec_idx, start_in_edl, end_in_edl)
-        self._bot_scale_total = 0.0
+        self._bot_px_per_sec = EDL_PIXELS_PER_SECOND
         self._trim_mode: str | None = None  # "left" | "right" | None
         self._trim_sec_idx: int | None = None
         self._trim_start_x = 0.0
+        self._trim_px_per_sec = EDL_PIXELS_PER_SECOND
         self._trim_orig_in = 0.0
         self._trim_orig_out = 0.0
         self._trim_max_dur: float | None = None
@@ -81,8 +93,16 @@ class DualTrackTimeline(tk.Frame):
             font=("Segoe UI", 7),
         ).pack(side=tk.RIGHT)
 
-        self._top_canvas = tk.Canvas(self, height=62, bg=M3["surface"], highlightthickness=0, bd=0)
+        self._top_canvas = tk.Canvas(self, height=TOP_CARD_HEIGHT + 10, bg=M3["surface"], highlightthickness=0, bd=0)
+        self._top_scroll = ttk.Scrollbar(
+            self,
+            orient=tk.HORIZONTAL,
+            style="M3.Horizontal.TScrollbar",
+            command=self._top_canvas.xview,
+        )
+        self._top_canvas.configure(xscrollcommand=self._top_scroll.set)
         self._top_canvas.pack(fill=tk.X, expand=False)
+        self._top_scroll.pack(fill=tk.X)
         self._top_canvas.bind("<Configure>", lambda _e: self.redraw())
         self._top_canvas.bind("<ButtonPress-1>", self._on_top_press)
         self._top_canvas.bind("<B1-Motion>", self._on_top_drag)
@@ -111,7 +131,15 @@ class DualTrackTimeline(tk.Frame):
         ).pack(side=tk.RIGHT)
 
         self._bot_canvas = tk.Canvas(self, height=96, bg=M3["surface"], highlightthickness=0, bd=0)
+        self._bot_scroll = ttk.Scrollbar(
+            self,
+            orient=tk.HORIZONTAL,
+            style="M3.Horizontal.TScrollbar",
+            command=self._bot_canvas.xview,
+        )
+        self._bot_canvas.configure(xscrollcommand=self._bot_scroll.set)
         self._bot_canvas.pack(fill=tk.BOTH, expand=True)
+        self._bot_scroll.pack(fill=tk.X)
         self._bot_canvas.bind("<Configure>", lambda _e: self.redraw())
         self._bot_canvas.bind("<Motion>", self._on_bot_hover)
         self._bot_canvas.bind("<ButtonPress-1>", self._on_bot_press)
@@ -126,6 +154,8 @@ class DualTrackTimeline(tk.Frame):
         selected_sec_idx: int,
         playhead_sec: float,
     ) -> None:
+        if selected_edl_idx != self._selected_edl_idx:
+            self._bot_canvas.xview_moveto(0.0)
         self._blocked = blocked
         self._selected_edl_idx = selected_edl_idx
         self._selected_sec_idx = selected_sec_idx
@@ -171,6 +201,7 @@ class DualTrackTimeline(tk.Frame):
         w, h = max(1, c.winfo_width()), max(1, c.winfo_height())
 
         if self._blocked:
+            c.configure(scrollregion=(0, 0, w, h))
             c.create_text(
                 w // 2,
                 h // 2,
@@ -181,8 +212,8 @@ class DualTrackTimeline(tk.Frame):
             return
 
         proj = self._get_project()
-        total = proj.total_duration_sec
-        if not proj.edls or total <= 0:
+        if not proj.edls:
+            c.configure(scrollregion=(0, 0, w, h))
             c.create_text(
                 w // 2,
                 h // 2,
@@ -192,42 +223,66 @@ class DualTrackTimeline(tk.Frame):
             )
             return
 
-        usable_w = max(1, w - PAD_X * 2)
-        y0, y1 = 8, h - 10
+        content_w = max(
+            w,
+            PAD_X * 2 + len(proj.edls) * TOP_CARD_WIDTH + max(0, len(proj.edls) - 1) * TOP_CARD_GAP,
+        )
+        c.configure(scrollregion=(0, 0, content_w, h))
+        y0 = (h - TOP_CARD_HEIGHT) // 2
+        y1 = y0 + TOP_CARD_HEIGHT
 
-        for start, end, edl_idx, doc in proj.edl_ranges():
-            x0 = PAD_X + (start / total) * usable_w
-            x1 = PAD_X + (end / total) * usable_w
-            draw_x1 = max(x0 + 6, x1 - 2)
-            self._top_boxes.append((x0, draw_x1, edl_idx))
+        for edl_idx, doc in enumerate(proj.edls):
+            x0 = PAD_X + edl_idx * (TOP_CARD_WIDTH + TOP_CARD_GAP)
+            x1 = x0 + TOP_CARD_WIDTH
+            self._top_boxes.append((x0, x1, edl_idx))
 
             color = TIMELINE_PALETTES[edl_idx % len(TIMELINE_PALETTES)][0]
             is_sel = edl_idx == self._selected_edl_idx
             is_dragging = self._drag_edl_moved and edl_idx == self._drag_edl_idx
-            fill = M3["surface_highest"] if is_dragging else color
-            outline = M3["primary"] if is_sel else M3["surface"]
+            fill = M3["surface_highest"] if is_dragging else M3["surface_low"]
+            outline = M3["primary"] if is_sel else M3["outline_variant"]
             c.create_rectangle(
-                x0 + 1, y0, draw_x1, y1,
+                x0, y0, x1, y1,
                 fill=fill,
                 outline=outline,
                 width=2 if is_sel else 1,
             )
+            c.create_rectangle(x0 + 1, y0 + 1, x1 - 1, y0 + 3, fill=color, outline=color)
+
             label = doc.name or (doc.path.stem if doc.path else f"Clip {edl_idx + 1}")
-            if draw_x1 - x0 > 58:
-                c.create_text(
-                    x0 + 10, (y0 + y1) / 2 - 7,
-                    text=label,
-                    anchor=tk.W,
-                    fill=M3["on_surface"],
-                    font=FONTS["label"],
-                )
-                c.create_text(
-                    x0 + 10, (y0 + y1) / 2 + 9,
-                    text=f"{doc.total_duration_sec:.1f}s · {len(doc.segments)} slice(s)",
-                    anchor=tk.W,
-                    fill=M3["on_surface_muted"],
-                    font=FONTS["mono_sm"],
-                )
+            if len(label) > 17:
+                label = f"{label[:14]}..."
+            text_x = x0 + TOP_THUMB_SIZE[0] + 16
+            first_source = next((seg.source_path for seg in doc.segments if seg.source_path), "")
+            thumbnail = self._get_thumbnail(first_source) if first_source else None
+            if thumbnail is None:
+                thumb_x0, thumb_y0 = x0 + 7, y0 + 8
+                thumb_x1, thumb_y1 = thumb_x0 + TOP_THUMB_SIZE[0], thumb_y0 + TOP_THUMB_SIZE[1]
+                c.create_rectangle(thumb_x0, thumb_y0, thumb_x1, thumb_y1, fill=M3["surface_highest"], outline=M3["outline_variant"])
+                media_label = Path(first_source).suffix.upper().lstrip(".") if first_source else "EDL"
+                c.create_text((thumb_x0 + thumb_x1) / 2, (thumb_y0 + thumb_y1) / 2, text=media_label or "MEDIA", fill=M3["on_surface_muted"], font=FONTS["caption"])
+            else:
+                photo = self._top_photo_cache.get(first_source.lower())
+                if photo is None:
+                    fitted = thumbnail.convert("RGB").resize(TOP_THUMB_SIZE, Image.Resampling.BILINEAR)
+                    photo = ImageTk.PhotoImage(fitted, master=c)
+                    self._top_photo_cache[first_source.lower()] = photo
+                c.create_image(x0 + 7, y0 + 8, image=photo, anchor=tk.NW)
+
+            c.create_text(
+                text_x, y0 + 15,
+                text=label,
+                anchor=tk.W,
+                fill=M3["on_surface"],
+                font=FONTS["label"],
+            )
+            c.create_text(
+                text_x, y0 + 44,
+                text=f"{doc.total_duration_sec:.1f}s · {len(doc.segments)} slice(s)",
+                anchor=tk.W,
+                fill=M3["on_surface_muted"],
+                font=FONTS["mono_sm"],
+            )
 
         # Drop indicator bar while dragging to reorder
         if self._drag_edl_moved and self._drop_insert_idx is not None:
@@ -238,10 +293,6 @@ class DualTrackTimeline(tk.Frame):
                 ix = self._top_boxes[self._drop_insert_idx][0]
             c.create_line(ix, 4, ix, h - 4, fill=M3["primary_hover"], width=3)
 
-        # Playhead line on overview
-        px = PAD_X + (max(0.0, min(self._playhead_sec, total)) / total) * usable_w
-        c.create_line(px, 2, px, h - 2, fill=M3["playhead"], width=2)
-
     def _hit_top_edl(self, x: float) -> int | None:
         for x0, x1, edl_idx in self._top_boxes:
             if x0 <= x <= x1:
@@ -251,18 +302,20 @@ class DualTrackTimeline(tk.Frame):
     def _on_top_press(self, event: tk.Event) -> None:
         if self._blocked:
             return
-        idx = self._hit_top_edl(event.x)
+        pointer_x = self._top_canvas.canvasx(event.x)
+        idx = self._hit_top_edl(pointer_x)
         if idx is None:
             return
         self._drag_edl_idx = idx
-        self._drag_edl_start_x = float(event.x)
+        self._drag_edl_start_x = pointer_x
         self._drag_edl_moved = False
         self._drop_insert_idx = None
 
     def _on_top_drag(self, event: tk.Event) -> None:
         if self._blocked or self._drag_edl_idx is None:
             return
-        if abs(event.x - self._drag_edl_start_x) > 8:
+        pointer_x = self._top_canvas.canvasx(event.x)
+        if abs(pointer_x - self._drag_edl_start_x) > 8:
             self._drag_edl_moved = True
             self._top_canvas.configure(cursor="fleur")
         if not self._drag_edl_moved:
@@ -270,7 +323,7 @@ class DualTrackTimeline(tk.Frame):
         # Find nearest slot by comparing pointer x to clip midpoints
         insert_idx = len(self._top_boxes)
         for slot, (x0, x1, _edl_idx) in enumerate(self._top_boxes):
-            if event.x < (x0 + x1) / 2.0:
+            if pointer_x < (x0 + x1) / 2.0:
                 insert_idx = slot
                 break
         self._drop_insert_idx = insert_idx
@@ -310,12 +363,14 @@ class DualTrackTimeline(tk.Frame):
         if self._blocked:
             self._bot_title_var.set("EDL VIEW")
             self._bot_hint_var.set("Locked during analysis")
+            c.configure(scrollregion=(0, 0, w, h))
             return
 
         proj = self._get_project()
         if not (0 <= self._selected_edl_idx < len(proj.edls)):
             self._bot_title_var.set("EDL VIEW")
             self._bot_hint_var.set("Select a clip above to view slices & keyframes")
+            c.configure(scrollregion=(0, 0, w, h))
             c.create_text(
                 w // 2,
                 h // 2,
@@ -327,12 +382,12 @@ class DualTrackTimeline(tk.Frame):
 
         doc: EDLDocument = proj.edls[self._selected_edl_idx]
         total = doc.total_duration_sec
-        self._bot_scale_total = total
         name = doc.name or (doc.path.stem if doc.path else f"Clip {self._selected_edl_idx + 1}")
         self._bot_title_var.set(f"EDL VIEW · {name}  ({total:.1f}s)")
         self._bot_hint_var.set("Drag slice edges to extend/trim  ·  Click slice to set keyframes")
 
         if total <= 0 or not doc.segments:
+            c.configure(scrollregion=(0, 0, w, h))
             c.create_text(
                 w // 2,
                 h // 2,
@@ -342,12 +397,15 @@ class DualTrackTimeline(tk.Frame):
             )
             return
 
-        usable_w = max(1, w - PAD_X * 2)
+        content_w = max(w, PAD_X * 2 + total * EDL_PIXELS_PER_SECOND)
+        usable_w = content_w - PAD_X * 2
+        self._bot_px_per_sec = usable_w / total
+        c.configure(scrollregion=(0, 0, content_w, h))
         ruler_y = 20
         y0, y1 = 28, h - 14
 
         # Ruler
-        c.create_line(PAD_X, ruler_y, w - PAD_X, ruler_y, fill=M3["outline_variant"])
+        c.create_line(PAD_X, ruler_y, content_w - PAD_X, ruler_y, fill=M3["outline_variant"])
         step = 1.0 if total <= 20 else (2.0 if total <= 50 else (5.0 if total <= 120 else 10.0))
         t = 0.0
         while t <= total + 0.001:
@@ -356,7 +414,7 @@ class DualTrackTimeline(tk.Frame):
             c.create_text(x, ruler_y - 10, text=f"{t:.0f}s", fill=M3["on_surface_dim"], font=FONTS["mono_sm"])
             t += step
 
-        c.create_rectangle(PAD_X, y0, w - PAD_X, y1, fill=M3["surface_low"], outline=M3["outline_variant"])
+        c.create_rectangle(PAD_X, y0, content_w - PAD_X, y1, fill=M3["surface_low"], outline=M3["outline_variant"])
 
         palette = TIMELINE_PALETTES[self._selected_edl_idx % len(TIMELINE_PALETTES)]
         cursor = 0.0
@@ -428,7 +486,7 @@ class DualTrackTimeline(tk.Frame):
     def _on_bot_hover(self, event: tk.Event) -> None:
         if self._blocked or self._trim_mode is not None:
             return
-        hit = self._hit_bot(event.x)
+        hit = self._hit_bot(self._bot_canvas.canvasx(event.x))
         if hit and hit[1] in ("left", "right"):
             self._bot_canvas.configure(cursor="sb_h_double_arrow")
         else:
@@ -441,13 +499,15 @@ class DualTrackTimeline(tk.Frame):
         if not (0 <= self._selected_edl_idx < len(proj.edls)):
             return
         doc = proj.edls[self._selected_edl_idx]
-        hit = self._hit_bot(event.x)
+        pointer_x = self._bot_canvas.canvasx(event.x)
+        hit = self._hit_bot(pointer_x)
         if hit and hit[1] in ("left", "right"):
             sec_idx, mode = hit
             seg = doc.segments[sec_idx]
             self._trim_mode = mode
             self._trim_sec_idx = sec_idx
-            self._trim_start_x = float(event.x)
+            self._trim_start_x = pointer_x
+            self._trim_px_per_sec = self._bot_px_per_sec
             self._trim_orig_in = float(seg.in_sec)
             self._trim_orig_out = float(seg.out_sec)
             self._trim_max_dur = self._source_duration_for(seg)
@@ -456,7 +516,7 @@ class DualTrackTimeline(tk.Frame):
             return
 
         # Click or scrub inside the selected EDL
-        self._seek_bot(event.x)
+        self._seek_bot(pointer_x)
 
     def _on_bot_drag(self, event: tk.Event) -> None:
         if self._blocked:
@@ -469,10 +529,8 @@ class DualTrackTimeline(tk.Frame):
             if not (0 <= self._trim_sec_idx < len(doc.segments)):
                 return
             seg = doc.segments[self._trim_sec_idx]
-            w = max(1, self._bot_canvas.winfo_width())
-            usable_w = max(1, w - PAD_X * 2)
-            total = max(0.5, self._bot_scale_total)
-            dt = ((float(event.x) - self._trim_start_x) / usable_w) * total
+            pointer_x = self._bot_canvas.canvasx(event.x)
+            dt = (pointer_x - self._trim_start_x) / max(1.0, self._trim_px_per_sec)
 
             if self._trim_mode == "left":
                 new_in = max(0.0, min(self._trim_orig_in + dt, self._trim_orig_out - MIN_SEG_DUR))
@@ -489,7 +547,7 @@ class DualTrackTimeline(tk.Frame):
             self.redraw()
             return
 
-        self._seek_bot(event.x)
+        self._seek_bot(self._bot_canvas.canvasx(event.x))
 
     def _on_bot_release(self, _event: tk.Event) -> None:
         if self._trim_mode is not None:
@@ -511,8 +569,6 @@ class DualTrackTimeline(tk.Frame):
         total = doc.total_duration_sec
         if total <= 0:
             return
-        w = max(1, self._bot_canvas.winfo_width())
-        usable_w = max(1, w - PAD_X * 2)
-        ratio = max(0.0, min(1.0, (x - PAD_X) / usable_w))
-        global_sec = self._edl_global_offset(self._selected_edl_idx) + ratio * total
+        local_sec = max(0.0, min(total, (x - PAD_X) / max(1.0, self._bot_px_per_sec)))
+        global_sec = self._edl_global_offset(self._selected_edl_idx) + local_sec
         self._on_seek(global_sec)

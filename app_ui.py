@@ -486,6 +486,7 @@ class OSVAgentEditApp:
         self.timeline_view = DualTrackTimeline(
             tl_panel,
             get_project=lambda: self.project,
+            get_thumbnail=lambda source_path: self._thumb_images.get(source_path.lower()),
             on_select_edl=self._on_timeline_select_edl,
             on_reorder_edl=self._on_timeline_reorder_edl,
             on_select_section=self._on_timeline_select_section,
@@ -800,6 +801,8 @@ class OSVAgentEditApp:
         card = self._source_cards.get(idx)
         if card is not None and card.winfo_exists():
             card.set_thumbnail(photo)
+        if hasattr(self, "timeline_view"):
+            self.timeline_view.redraw()
         if self._analyzing_sources and self._analysis_current_path.lower() == key:
             self._redraw_preview_canvas()
 

@@ -42,8 +42,8 @@ The Contact Sheet renderer shows four yaw views for 360 media. Flat-media speech
 
 `DualTrackTimeline` has:
 
-- **Clip Overview:** One block per EDL, click to select/inspect, drag to reorder, and a combined-project playhead.
-- **EDL View:** Selected EDL slices, time ruler, keyframe markers, click/scrub, and drag-edge trim/extend. Trimming is constrained by known source duration; if unavailable, the right-edge limit falls back to a bounded extension.
+- **Clip Overview:** Fixed-width thumbnail card per EDL, click to select/inspect, drag to reorder. A horizontal scrollbar below the card row navigates projects with many EDLs.
+- **EDL View:** Selected EDL slices, time ruler, keyframe markers, click/scrub, and drag-edge trim/extend. A separate horizontal scrollbar below the track navigates long EDLs; trimming is constrained by known source duration, or a bounded extension when duration is unavailable.
 - Transport controls step/jump the playhead in seconds or frames.
 
 ## UI State / Callback Rules
