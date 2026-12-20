@@ -43,6 +43,8 @@ class EDLDocument:
     media_root: Path | None = None
     default_fps: float = 50.0
     schema_kind: str = "reframe_plan"  # "reframe_plan" or "edl"
+    edl_id: str = ""
+    name: str = ""
 
     @property
     def total_duration_sec(self) -> float:

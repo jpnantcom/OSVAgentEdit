@@ -1,27 +1,33 @@
 # OSVAgentEdit
 
-Cross-platform desktop EDL viewer and live 360° reframe previewer powered by **OpenOSV** (`osvtool`).
+Cross-platform desktop multi-EDL project editor and live 360° reframe previewer powered by **OpenOSV** (`osvtool`) and **DuckDB**.
 
 ## Layout
-- **Left panel (Sources):** Load an EDL JSON, inspect unique source clips and ordered EDL segments, filter/click to jump directly to a segment.
-- **Right panel (Preview):** Live OpenOSV frame preview with real-time render latency readout, cache status, and interactive `yaw` / `pitch` / `roll` / `fov` / `stab` controls you can tweak and save back to the EDL JSON.
-- **Bottom panel (EDL Timeline):** Proportional segment blocks on a scrollable time ruler, click-and-drag playhead scrubbing, step frame buttons, and segment selection.
+- **Left panel (Project Tree):** Displays multiple EDL scripts in a hierarchy (`EDL1` -> sections, `EDL2` -> sections, ...). Add/remove EDLs and click any section to jump to it on the combined timeline.
+- **Right panel (Preview):** Live OpenOSV frame preview with real-time render latency readout, cache status, and interactive `yaw` / `pitch` / `fov` / `stab` controls.
+- **Bottom panel (EDL Timeline):** Proportional section blocks across all EDLs on a shared time ruler with per-EDL color grouping, click-and-drag playhead scrubbing, and frame-step buttons.
 
-## Supported EDL Formats
+## DuckDB Project Format (`.duckdb`)
+Projects are saved as a DuckDB database containing three tables:
+- `project_meta` — project name, schema version, last updated timestamp
+- `edls` — ordered list of EDL scripts (`edl_id`, `name`, `source_json_path`, `schema_kind`, `default_fps`, `order_index`, `raw_json`)
+- `edl_sections` — ordered series of sections across all EDLs (`section_uid`, `edl_id`, `order_index`, `clip_id`, `source_path`, `beat`, `in_sec`, `out_sec`, `yaw`, `pitch`, `roll`, `fov`, `stab`, `keep_audio`, `transcript_cue`, `note`, `is_360`, `raw_json`)
+
+## Supported EDL JSON Formats
 - Per-clip `reframe_plan.json` (`clip`, `fps`, `segments[].yaw/pitch/roll/fov/stab`)
 - Day-level `EDL.json` (`segments[].source_file`, `reframe: { yaw_deg, pitch_deg, roll_deg, fov_deg }`, `keep_audio`, `asr_cue`, `note`)
 
 ## Requirements
 - Python 3.10+ (with standard-library `tkinter`)
-- `Pillow` (`pip install -r requirements.txt`)
+- `Pillow` and `duckdb` (`pip install -r requirements.txt`)
 - [OpenOSV](https://github.com/Kemerd/OpenOSV) CLI (`osvtool` / `osvtool.exe`)
 
 ## Run
 ### Windows
 ```powershell
 .\run.ps1
-# or open an EDL directly:
-python osv_agent_edit.py "E:\Osaka2026\FinalClip\test_0011\reframe_plan.json"
+# open a DuckDB project or import a JSON EDL directly:
+python osv_agent_edit.py "E:\Osaka2026\FinalClip\osaka_project.duckdb"
 ```
 
 ### macOS / Linux
@@ -29,21 +35,5 @@ python osv_agent_edit.py "E:\Osaka2026\FinalClip\test_0011\reframe_plan.json"
 chmod +x run.sh
 ./run.sh
 # or:
-python3 osv_agent_edit.py /path/to/EDL.json
+python3 osv_agent_edit.py /path/to/project.duckdb
 ```
-
-## OpenOSV Discovery
-`OSVAgentEdit` looks for `osvtool` in:
-1. `OPENOSV_TOOL` environment variable (full executable path)
-2. `OPENOSV_HOME` environment variable (`$OPENOSV_HOME/osvtool[.exe]`)
-3. System `PATH`
-4. Saved path in `~/.osv_agent_edit.json`
-5. Common local paths (e.g. `D:\Programs\OpenOSV\osvtool.exe`)
-
-You can also click **Set osvtool…** in the toolbar to pick the executable manually.
-
-## Fast Scrubbing Design
-- Uses `--purpose interactive --size 640x360 --no-audio` so OpenOSV skips slow clip-wide analysis during scrubbing.
-- Uses a latest-wins background render queue so dragging the playhead never piles up stale subprocesses.
-- Caches rendered frames in memory and a temp directory keyed by `(source, frame, yaw, pitch, roll, fov, stab, size)` so revisiting frames is near-instant (a few ms).
-- Note: Cold-starting `osvtool` takes longer than a cached lookup because each CLI call opens the clip and initializes the GPU backend.
