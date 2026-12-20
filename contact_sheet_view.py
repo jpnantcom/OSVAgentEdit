@@ -13,7 +13,7 @@ from typing import Any, Callable
 from PIL import Image, ImageTk
 
 from contact_card import find_ffmpeg
-from osvpy import OsvClip
+from osvpy import OsvClip, OsvVideoClip
 from project_store import SourceMediaItem
 
 
@@ -511,6 +511,8 @@ class ContactSheetView(ttk.Frame):
     ) -> None:
         src_path = Path(file_path)
         clip: OsvClip | None = None
+        video_clip: OsvVideoClip | None = None
+        video_open_failed = False
         ffmpeg = find_ffmpeg() if not is_360 else None
         dll_path = self._get_dll_path()
         loaded_count = 0
@@ -541,7 +543,7 @@ class ContactSheetView(ttk.Frame):
                             except Exception:
                                 img = None
 
-                    # 2. Otherwise render in-process with osvpy.dll (360) or FFmpeg (flat)
+                    # 2. Otherwise render in-process with osvpy.dll (360 or flat MP4/MOV via HwAccel::Auto)
                     if img is None and is_360 and dll_path and Path(dll_path).is_file() and src_path.is_file():
                         try:
                             if clip is None:
@@ -553,11 +555,25 @@ class ContactSheetView(ttk.Frame):
                             img = clip.render_image(frame_idx, 320, 180, yaw=float(yaw or 0), pitch=0.0, roll=0.0, fov=115.0)
                         except Exception:
                             img = None
-                    elif img is None and not is_360 and ffmpeg and src_path.is_file():
-                        try:
-                            img = _extract_ffmpeg_frame(ffmpeg, src_path, t_sec, 480, 270)
-                        except Exception:
-                            img = None
+                    elif img is None and not is_360 and src_path.is_file():
+                        if not video_open_failed and dll_path and Path(dll_path).is_file():
+                            try:
+                                if video_clip is None:
+                                    lrf = src_path.with_suffix(".LRF")
+                                    media_in = str(lrf if lrf.is_file() else src_path)
+                                    video_clip = OsvVideoClip(media_in, dll_path=Path(dll_path))
+                                    fps = float(video_clip.info.fps or 30.0)
+                                frame_idx = max(0, int(round(t_sec * fps)))
+                                img = video_clip.read_image(frame_idx, 480, 270)
+                            except Exception:
+                                if video_clip is None:
+                                    video_open_failed = True
+                                img = None
+                        if img is None and ffmpeg:
+                            try:
+                                img = _extract_ffmpeg_frame(ffmpeg, src_path, t_sec, 480, 270)
+                            except Exception:
+                                img = None
 
                     if img is not None:
                         self._remember_thumb(key, img)
@@ -577,6 +593,11 @@ class ContactSheetView(ttk.Frame):
             if clip is not None:
                 try:
                     clip.close()
+                except Exception:
+                    pass
+            if video_clip is not None:
+                try:
+                    video_clip.close()
                 except Exception:
                     pass
 
