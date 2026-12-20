@@ -19,12 +19,16 @@ class StartView(tk.Frame):
         save_state: Callable[[dict], None],
         on_open_project: Callable[[str], None],
         on_project_created: Callable[[ProjectDocument], None],
+        get_dll_path: Callable[[], str | None] | None = None,
+        on_pick_dll: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(parent, bg=M3["bg"])
         self._get_state = get_state
         self._save_state = save_state
         self._on_open_project = on_open_project
         self._on_project_created = on_project_created
+        self._get_dll_path = get_dll_path
+        self._on_pick_dll = on_pick_dll
         self._last_project_path = ""
         self._build_ui()
 
@@ -251,7 +255,67 @@ class StartView(tk.Frame):
         )
         self._error_lbl.pack(side=tk.LEFT, padx=(14, 0))
 
+        # Card C: Engine / osvpy.dll setting
+        eng_card = tk.Frame(
+            center,
+            bg=M3["surface_container"],
+            highlightthickness=1,
+            highlightbackground=M3["outline_variant"],
+            padx=20,
+            pady=12,
+        )
+        eng_card.pack(fill=tk.X, pady=(16, 0))
+        eng_left = tk.Frame(eng_card, bg=M3["surface_container"])
+        eng_left.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        tk.Label(
+            eng_left,
+            text="OSVPY.DLL ENGINE",
+            bg=M3["surface_container"],
+            fg=M3["on_surface_dim"],
+            font=("Segoe UI", 7, "bold"),
+            anchor=tk.W,
+        ).pack(anchor=tk.W)
+        self._dll_status_lbl = tk.Label(
+            eng_left,
+            text="Checking…",
+            bg=M3["surface_container"],
+            fg=M3["on_surface_muted"],
+            font=FONTS["mono_sm"],
+            anchor=tk.W,
+        )
+        self._dll_status_lbl.pack(anchor=tk.W, pady=(2, 0))
+        self._dll_pick_btn = MaterialButton(
+            eng_card,
+            text="Set osvpy.dll…",
+            variant="outlined",
+            height=30,
+            padx=14,
+            bg=M3["surface_container"],
+            command=self._pick_dll_clicked,
+        )
+        self._dll_pick_btn.pack(side=tk.RIGHT)
+        self.refresh_dll_status()
+
+    def _pick_dll_clicked(self) -> None:
+        if self._on_pick_dll:
+            self._on_pick_dll()
+        self.refresh_dll_status()
+
+    def refresh_dll_status(self) -> None:
+        if not hasattr(self, "_dll_status_lbl"):
+            return
+        dll = self._get_dll_path() if self._get_dll_path else None
+        if dll and Path(dll).is_file():
+            self._dll_status_lbl.configure(text=str(dll), fg=M3["success"])
+            self._dll_pick_btn.set_text("Change…")
+            self._dll_pick_btn.set_variant("outlined")
+        else:
+            self._dll_status_lbl.configure(text="osvpy.dll not found — click to select", fg=M3["error"])
+            self._dll_pick_btn.set_text("Set osvpy.dll…")
+            self._dll_pick_btn.set_variant("danger")
+
     def refresh_last_project(self) -> None:
+        self.refresh_dll_status()
         state = self._get_state()
         last_path = state.get("last_project_path") or ""
         summary = read_project_summary(last_path) if last_path else None

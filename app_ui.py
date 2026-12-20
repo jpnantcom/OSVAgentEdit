@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import sys
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from typing import Any
@@ -22,6 +23,7 @@ from project_store import (
     upsert_source_media,
 )
 from start_view import StartView
+from timeline_view import DualTrackTimeline
 from ui_theme import (
     FONTS,
     M3,
@@ -229,6 +231,8 @@ class OSVAgentEditApp:
         self._analysis_step_msg = ""
         self._analysis_stop = False
         self._sources_hovering = False
+        self._last_saved_at: float | None = None
+        self._saved_tick_id: str | None = None
 
         self.renderer = OpenOSVRenderer(on_result=self._on_render_result_bg)
 
@@ -241,6 +245,8 @@ class OSVAgentEditApp:
             save_state=_save_app_state,
             on_open_project=self.load_project_file,
             on_project_created=self._on_project_created,
+            get_dll_path=lambda: self.renderer.dll_path,
+            on_pick_dll=self._pick_osvpy_dll,
         )
         self._workspace_view = tk.Frame(self._root_container, bg=M3["bg"])
         self._build_workspace_ui()
@@ -264,12 +270,13 @@ class OSVAgentEditApp:
     def _show_workspace_view(self) -> None:
         self._start_view.pack_forget()
         self._workspace_view.pack(fill=tk.BOTH, expand=True)
-        self._update_tool_status()
         self._update_project_header()
+        self._refresh_saved_label()
 
     def _on_project_created(self, proj: ProjectDocument) -> None:
         self.project = proj
         self._reset_workspace_state()
+        self._mark_saved()
         self._show_workspace_view()
 
     # ==================================================================
@@ -292,11 +299,7 @@ class OSVAgentEditApp:
         self._proj_meta_var = tk.StringVar(value="")
         tk.Label(appbar, textvariable=self._proj_meta_var, bg=M3["surface_container"], fg=M3["on_surface_muted"], font=FONTS["caption"]).pack(side=tk.LEFT, padx=(12, 0))
 
-        self._dll_btn = MaterialButton(appbar, text="osvpy.dll", variant="outlined", height=28, padx=10, bg=M3["surface_container"], command=self._pick_osvpy_dll)
-        self._dll_btn.pack(side=tk.RIGHT, padx=(8, 0))
         MaterialButton(appbar, text="Save", variant="filled", height=30, padx=16, bg=M3["surface_container"], command=self._save_project).pack(side=tk.RIGHT, padx=(8, 0))
-        self._add_edl_btn = MaterialButton(appbar, text="Add EDL…", variant="tonal", height=30, padx=14, bg=M3["surface_container"], command=self._add_edl_dialog)
-        self._add_edl_btn.pack(side=tk.RIGHT, padx=(8, 0))
 
         self._global_status_var = tk.StringVar(value="")
         tk.Label(appbar, textvariable=self._global_status_var, bg=M3["surface_container"], fg=M3["on_surface_muted"], font=FONTS["caption"]).pack(side=tk.RIGHT, padx=(0, 10))
@@ -453,9 +456,9 @@ class OSVAgentEditApp:
         self._sb_lock_msg = tk.Label(self._sb_lock, text="Storyboard unlocks once every clip finishes analysis.", bg=M3["surface"], fg=M3["on_surface_muted"], font=FONTS["caption"], wraplength=240, justify=tk.CENTER)
         self._sb_lock_msg.pack()
 
-        # --- BOTTOM: SINGLE-TRACK TIMELINE ---
+        # --- BOTTOM: TWO-TRACK TIMELINE (Clip Overview + EDL View) ---
         tl_panel = tk.Frame(main_vpane, bg=M3["surface_container"], highlightthickness=1, highlightbackground=M3["outline_variant"])
-        main_vpane.add(tl_panel, minsize=185, height=205)
+        main_vpane.add(tl_panel, minsize=225, height=245)
 
         transport = tk.Frame(tl_panel, bg=M3["surface_container"], padx=14, pady=8)
         transport.pack(fill=tk.X)
@@ -466,11 +469,16 @@ class OSVAgentEditApp:
         tk.Label(transport, textvariable=self.timecode_var, bg=M3["surface_container"], fg=M3["on_surface"], font=FONTS["mono"]).pack(side=tk.RIGHT)
 
         make_hairline(tl_panel, "h").pack(fill=tk.X)
-        self.timeline_canvas = tk.Canvas(tl_panel, height=136, bg=M3["surface"], highlightthickness=0, bd=0)
-        self.timeline_canvas.pack(fill=tk.BOTH, expand=True, padx=1, pady=1)
-        self.timeline_canvas.bind("<Configure>", lambda _e: self._draw_timeline())
-        self.timeline_canvas.bind("<Button-1>", self._on_timeline_pointer)
-        self.timeline_canvas.bind("<B1-Motion>", self._on_timeline_pointer)
+        self.timeline_view = DualTrackTimeline(
+            tl_panel,
+            get_project=lambda: self.project,
+            on_select_edl=self._on_timeline_select_edl,
+            on_reorder_edl=self._on_timeline_reorder_edl,
+            on_select_section=self._on_timeline_select_section,
+            on_seek=self._set_playhead,
+            on_segment_trimmed=self._on_timeline_segment_trimmed,
+        )
+        self.timeline_view.pack(fill=tk.BOTH, expand=True, padx=1, pady=1)
 
     def _add_slider(self, parent: tk.Frame, label: str, var: tk.DoubleVar, lo: float, hi: float, col: int) -> None:
         box = tk.Frame(parent, bg=M3["surface"])
@@ -535,13 +543,32 @@ class OSVAgentEditApp:
         n_ready = sum(1 for s in self.project.sources if s.status in ("ready", "ready_warn"))
         self._proj_meta_var.set(f"{n_ready}/{n_src} sources ready  ·  {len(self.project.edls)} EDL(s)")
 
-    def _update_tool_status(self) -> None:
-        if self.renderer.dll_path and Path(self.renderer.dll_path).is_file():
-            self._dll_btn.set_text("osvpy OK")
-            self._dll_btn.set_variant("outlined")
+    def _mark_saved(self) -> None:
+        self._last_saved_at = time.monotonic()
+        self._refresh_saved_label()
+
+    def _refresh_saved_label(self) -> None:
+        if self._saved_tick_id is not None:
+            try:
+                self.root.after_cancel(self._saved_tick_id)
+            except Exception:
+                pass
+            self._saved_tick_id = None
+        if self._last_saved_at is None:
+            self._global_status_var.set("")
+            return
+        elapsed = max(0.0, time.monotonic() - self._last_saved_at)
+        if elapsed < 60:
+            text = "Saved Few Seconds Ago"
         else:
-            self._dll_btn.set_text("Set osvpy.dll")
-            self._dll_btn.set_variant("danger")
+            mins = int(elapsed // 60)
+            if mins < 60:
+                text = f"Saved {mins} Minute ago" if mins == 1 else f"Saved {mins} Minutes ago"
+            else:
+                hrs = mins // 60
+                text = f"Saved {hrs} Hour ago" if hrs == 1 else f"Saved {hrs} Hours ago"
+        self._global_status_var.set(text)
+        self._saved_tick_id = self.root.after(15000, self._refresh_saved_label)
 
     def _on_home_clicked(self) -> None:
         if self._analyzing_sources:
@@ -554,7 +581,7 @@ class OSVAgentEditApp:
         chosen = filedialog.askopenfilename(title="Select OpenOSV osvpy native library", filetypes=ftypes)
         if chosen:
             self.renderer.set_dll_path(chosen)
-            self._update_tool_status()
+            self._start_view.refresh_dll_status()
             self._schedule_render(immediate=True)
 
     def _open_project_dialog(self) -> None:
@@ -577,10 +604,8 @@ class OSVAgentEditApp:
 
         self.project = proj
         self._reset_workspace_state()
+        self._mark_saved()
         self._show_workspace_view()
-
-        if self.project.edls and self.project.edls[0].segments:
-            self._select_section(0, 0, jump_playhead=True)
 
         self._load_existing_thumbnails_async()
         pending = [i for i, s in enumerate(self.project.sources) if s.status not in ("ready", "ready_warn")]
@@ -605,7 +630,7 @@ class OSVAgentEditApp:
             state["last_save_dir"] = str(out.parent.resolve())
             _save_app_state(state)
             self._update_project_header()
-            self._global_status_var.set(f"Saved {out.name}")
+            self._mark_saved()
         except Exception as exc:
             messagebox.showerror("Save failed", str(exc))
 
@@ -613,7 +638,6 @@ class OSVAgentEditApp:
         self._analyzing_sources = blocked
         self._select_folder_btn.set_enabled(not blocked)
         self._reanalyze_btn.set_enabled(not blocked)
-        self._add_edl_btn.set_enabled(not blocked)
         self._rm_edl_btn.set_enabled(not blocked)
         if blocked:
             self._sb_content.pack_forget()
@@ -853,6 +877,8 @@ class OSVAgentEditApp:
         if 0 <= idx < len(self.project.sources) and idx in self._source_cards:
             self._source_cards[idx].update_state(self.project.sources[idx], selected=(idx == self.selected_src_idx))
         self._update_project_header()
+        if self.project.path is not None:
+            self._mark_saved()
 
     def _on_analysis_all_complete(self) -> None:
         self._analysis_current_path = ""
@@ -860,10 +886,11 @@ class OSVAgentEditApp:
         self._analysis_progress.set_progress(1.0, M3["success"])
         n_err = sum(1 for s in self.project.sources if s.status == "error")
         self._analysis_summary_var.set(f"Done · {self._analysis_done} processed ({n_err} error(s))." if n_err else f"All {len(self.project.sources)} clip(s) analyzed & saved to DuckDB.")
-        self._global_status_var.set("Analysis complete")
         self.render_status_var.set("Ready")
         self._set_blocked(False)
         self._update_project_header()
+        if self.project.path is not None:
+            self._mark_saved()
 
     # ==================================================================
     # Preview Canvas & Timeline
@@ -1075,55 +1102,73 @@ class OSVAgentEditApp:
         self._schedule_render(immediate=False)
 
     def _draw_timeline(self) -> None:
-        c = self.timeline_canvas
-        c.delete("all")
-        w, h = max(1, c.winfo_width()), max(1, c.winfo_height())
+        if not hasattr(self, "timeline_view"):
+            return
+        self.timeline_view.set_state(
+            blocked=self._analyzing_sources,
+            selected_edl_idx=self.selected_edl_idx,
+            selected_sec_idx=self.selected_sec_idx,
+            playhead_sec=self.playhead_sec,
+        )
 
+    def _on_timeline_select_edl(self, edl_idx: int) -> None:
+        if self._analyzing_sources or not (0 <= edl_idx < len(self.project.edls)):
+            return
+        self.selected_edl_idx = edl_idx
+        doc = self.project.edls[edl_idx]
+        if doc.segments:
+            self._select_section(edl_idx, 0, jump_playhead=True)
+        else:
+            self.selected_sec_idx = -1
+            self._draw_timeline()
+
+    def _on_timeline_select_section(self, edl_idx: int, sec_idx: int, seek_sec: float | None = None) -> None:
         if self._analyzing_sources:
-            c.create_text(w // 2, h // 2, text=f"Timeline locked while analyzing sources ({self._analysis_done} / {self._analysis_total})", fill=M3["on_surface_muted"], font=FONTS["body"])
             return
+        self._select_section(edl_idx, sec_idx, jump_playhead=(seek_sec is None))
+        if seek_sec is not None:
+            self._set_playhead(seek_sec)
 
-        total = self.project.total_duration_sec
-        if total <= 0:
-            c.create_text(w // 2, h // 2, text="Single-track timeline ready — click 'Add EDL…' after source analysis to populate.", fill=M3["on_surface_dim"], font=FONTS["caption"])
+    def _on_timeline_reorder_edl(self, from_idx: int, to_idx: int) -> None:
+        if self._analyzing_sources:
             return
-
-        pad_x, ruler_y, track_top, track_bot = 18, 26, 36, h - 18
-        usable_w = max(1, w - pad_x * 2)
-        c.create_line(pad_x, ruler_y, w - pad_x, ruler_y, fill=M3["outline_variant"])
-        step = 1.0 if total <= 25 else (2.0 if total <= 60 else (5.0 if total <= 150 else 10.0))
-        t = 0.0
-        while t <= total + 0.001:
-            x = pad_x + (t / total) * usable_w
-            c.create_line(x, ruler_y - 5, x, ruler_y, fill=M3["outline"])
-            c.create_text(x, ruler_y - 12, text=f"{t:.0f}s", fill=M3["on_surface_dim"], font=FONTS["mono_sm"])
-            t += step
-
-        c.create_rectangle(pad_x, track_top, w - pad_x, track_bot, fill=M3["surface_low"], outline=M3["outline_variant"])
-        for start, end, edl_idx, sec_idx, _doc, seg in self.project.timeline_positions():
-            x0, x1 = pad_x + (start / total) * usable_w, pad_x + (end / total) * usable_w
-            color = TIMELINE_PALETTES[edl_idx % len(TIMELINE_PALETTES)][sec_idx % 2]
-            is_sel = (edl_idx == self.selected_edl_idx and sec_idx == self.selected_sec_idx)
-            c.create_rectangle(x0 + 1, track_top + 2, max(x0 + 3, x1 - 1), track_bot - 2, fill=color, outline=M3["primary"] if is_sel else M3["surface"], width=2 if is_sel else 1)
-            if x1 - x0 > 62:
-                c.create_text(x0 + 8, track_top + 18, text=seg.label, anchor=tk.W, fill=M3["on_surface"], font=FONTS["label"])
-                c.create_text(x0 + 8, track_top + 34, text=f"{seg.duration_sec:.1f}s · y{seg.yaw:.0f}°", anchor=tk.W, fill=M3["on_surface_muted"], font=FONTS["mono_sm"])
-            if seg.keyframes and seg.duration_sec > 0:
-                ky = track_bot - 12
-                for kf in seg.keyframes:
-                    kx = x0 + max(0.0, min(1.0, kf.t_sec / seg.duration_sec)) * (x1 - x0)
-                    c.create_polygon(kx, ky - 5, kx + 5, ky, kx, ky + 5, kx - 5, ky, fill=M3["warning"], outline=M3["scrim"])
-
-        px = pad_x + (max(0.0, min(self.playhead_sec, total)) / total) * usable_w
-        c.create_line(px, 6, px, h - 6, fill=M3["playhead"], width=2)
-        c.create_polygon(px - 6, 4, px + 6, 4, px, 13, fill=M3["playhead"], outline=M3["playhead"])
-
-    def _on_timeline_pointer(self, event: tk.Event) -> None:
-        if self._analyzing_sources or self.project.total_duration_sec <= 0:
+        n = len(self.project.edls)
+        if not (0 <= from_idx < n and 0 <= to_idx < n) or from_idx == to_idx:
             return
-        w = max(1, self.timeline_canvas.winfo_width())
-        usable_w = max(1, w - 36)
-        self._set_playhead(max(0.0, min(1.0, (event.x - 18) / usable_w)) * self.project.total_duration_sec)
+        selected_doc = self.project.edls[self.selected_edl_idx] if 0 <= self.selected_edl_idx < n else None
+        moved = self.project.edls.pop(from_idx)
+        self.project.edls.insert(to_idx, moved)
+        if selected_doc is not None:
+            self.selected_edl_idx = self.project.edls.index(selected_doc)
+        self._rebuild_storyboard_tree()
+        if 0 <= self.selected_edl_idx < n and self.project.edls[self.selected_edl_idx].segments:
+            self.selected_sec_idx = min(max(0, self.selected_sec_idx), len(self.project.edls[self.selected_edl_idx].segments) - 1)
+            self.playhead_sec = self.project.start_time_for(self.selected_edl_idx, self.selected_sec_idx)
+        self._draw_timeline()
+        if self.project.path is not None:
+            try:
+                save_project(self.project, self.project.path)
+                self._mark_saved()
+            except Exception:
+                pass
+
+    def _on_timeline_segment_trimmed(self, edl_idx: int, sec_idx: int) -> None:
+        if self._analyzing_sources or not (0 <= edl_idx < len(self.project.edls)):
+            return
+        doc = self.project.edls[edl_idx]
+        if not (0 <= sec_idx < len(doc.segments)):
+            return
+        seg = doc.segments[sec_idx]
+        self._rebuild_storyboard_tree()
+        self._refresh_kf_ui(doc, seg)
+        self._draw_timeline()
+        self._schedule_render(immediate=True)
+        if self.project.path is not None:
+            try:
+                save_project(self.project, self.project.path)
+                self._mark_saved()
+            except Exception:
+                pass
 
     def _set_playhead(self, sec: float) -> None:
         if self._analyzing_sources or self.project.total_duration_sec <= 0:
