@@ -25,7 +25,7 @@ Top region is a horizontally divided pane with three zones; the bottom region is
 
 ### Preview — center
 
-- Shows the current image/render and status. The segmented bar includes Preview and a legacy Contact Sheet tab; selecting a source card routes the Contact Sheet to Storyboard and returns this center zone to Preview.
+- Shows the current image/render and status under a single Preview heading. Selecting a source card opens its Contact Sheet in the right Storyboard panel; the middle panel remains on Preview.
 - Controls: yaw, pitch, FOV, stabilization, output size, proxy preference, and segment keyframe add/remove.
 - During source analysis, the current clip thumbnail is dimmed and progress text is overlaid.
 

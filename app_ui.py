@@ -30,7 +30,6 @@ from ui_theme import (
     TIMELINE_PALETTES,
     MaterialButton,
     MaterialProgressBar,
-    MaterialSegmentedBar,
     apply_ttk_styles,
     extract_clip_thumbnail,
     make_hairline,
@@ -360,14 +359,13 @@ class OSVAgentEditApp:
         self._src_inner.bind("<Leave>", lambda _e: self._set_sources_hover(False))
         self._src_canvas.bind_all("<MouseWheel>", self._on_sources_mousewheel, add="+")
 
-        # --- CENTER: PREVIEW & CONTACT SHEET ---
+        # --- CENTER: PREVIEW ---
         center_panel = tk.Frame(top_hpane, bg=M3["surface_container"], highlightthickness=1, highlightbackground=M3["outline_variant"])
         top_hpane.add(center_panel, minsize=460, stretch="always")
 
         center_hdr = tk.Frame(center_panel, bg=M3["surface_container"], padx=12)
         center_hdr.pack(fill=tk.X)
-        self._center_tabs = MaterialSegmentedBar(center_hdr, tabs=[("preview", "PREVIEW"), ("contact", "CONTACT SHEET")], on_change=self._switch_center_tab, bg=M3["surface_container"])
-        self._center_tabs.pack(side=tk.LEFT)
+        tk.Label(center_hdr, text="PREVIEW", bg=M3["surface_container"], fg=M3["primary"], font=FONTS["label"]).pack(side=tk.LEFT)
         self.render_status_var = tk.StringVar(value="Idle")
         tk.Label(center_hdr, textvariable=self.render_status_var, bg=M3["surface_container"], fg=M3["on_surface_muted"], font=FONTS["caption"]).pack(side=tk.RIGHT, pady=8)
 
@@ -413,8 +411,6 @@ class OSVAgentEditApp:
         MaterialButton(kf_btns, text="- KF", variant="outlined", height=26, padx=10, bg=M3["surface"], command=self._remove_keyframe).pack(side=tk.LEFT)
         for c in range(3):
             ctrl.columnconfigure(c, weight=1)
-
-        self.contact_sheet_view = ContactSheetView(self._center_stack, get_dll_path=lambda: self.renderer.dll_path)
 
         # --- RIGHT: STORYBOARD ---
         sb_panel = tk.Frame(top_hpane, bg=M3["surface_container"], highlightthickness=1, highlightbackground=M3["outline_variant"])
@@ -515,17 +511,6 @@ class OSVAgentEditApp:
         tk.Scale(box, from_=lo, to=hi, orient=tk.HORIZONTAL, variable=var, showvalue=False, resolution=1, bg=M3["surface"], fg=M3["primary"], troughcolor=M3["surface_highest"], activebackground=M3["primary_hover"], highlightthickness=0, bd=0, sliderrelief=tk.FLAT, sliderlength=14, width=6, command=on_slide).pack(fill=tk.X)
         var.trace_add("write", lambda *_: val_lbl.configure(text=f"{var.get():.0f}°"))
 
-    def _switch_center_tab(self, tab_key: str) -> None:
-        if tab_key == "contact":
-            self._preview_pane.pack_forget()
-            self.contact_sheet_view.pack(fill=tk.BOTH, expand=True)
-            if 0 <= self.selected_src_idx < len(self.project.sources):
-                self.contact_sheet_view.show_source(self.project.sources[self.selected_src_idx])
-        else:
-            self.contact_sheet_view.pack_forget()
-            self._preview_pane.pack(fill=tk.BOTH, expand=True)
-            self._redraw_preview_canvas()
-
     def _set_sources_hover(self, active: bool) -> None:
         self._sources_hovering = active
 
@@ -554,7 +539,6 @@ class OSVAgentEditApp:
         self._draw_timeline()
         self._redraw_preview_canvas()
         self._update_project_header()
-        self.contact_sheet_view.clear()
         self._storyboard_contact_sheet.clear()
 
     def _update_project_header(self) -> None:
@@ -663,9 +647,6 @@ class OSVAgentEditApp:
             self._sb_content.pack_forget()
             self._sb_contact.pack_forget()
             self._sb_lock.pack(fill=tk.BOTH, expand=True)
-            self._center_tabs.select("preview", notify=False)
-            self.contact_sheet_view.pack_forget()
-            self._preview_pane.pack(fill=tk.BOTH, expand=True)
         else:
             self._sb_lock.pack_forget()
             if self._active_storyboard_source_idx is not None and 0 <= self._active_storyboard_source_idx < len(self.project.sources):
@@ -756,7 +737,6 @@ class OSVAgentEditApp:
         self.selected_src_idx = idx
         for i, card in self._source_cards.items():
             card.update_state(self.project.sources[i], selected=(i == idx))
-        self._center_tabs.select("preview", notify=True)
         self._show_storyboard_contact_sheet(idx)
 
     def _show_storyboard_contact_sheet(self, idx: int) -> None:
@@ -1103,9 +1083,6 @@ class OSVAgentEditApp:
         self._updating_controls = False
         self._refresh_kf_ui(doc, seg)
         if jump_playhead:
-            self._center_tabs.select("preview", notify=False)
-            self.contact_sheet_view.pack_forget()
-            self._preview_pane.pack(fill=tk.BOTH, expand=True)
             self.playhead_sec = self.project.start_time_for(edl_idx, sec_idx)
             self._draw_timeline()
             self._schedule_render(immediate=True)
@@ -1332,7 +1309,6 @@ class OSVAgentEditApp:
 
     def _on_close(self) -> None:
         self._analysis_stop = True
-        self.contact_sheet_view.shutdown()
         self._storyboard_contact_sheet.shutdown()
         self.renderer.shutdown()
         self.root.destroy()
