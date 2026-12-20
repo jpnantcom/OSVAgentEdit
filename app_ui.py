@@ -1,427 +1,484 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import sys
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
+from typing import Any
 
 from PIL import Image, ImageTk
-
-try:
-    from tkinterdnd2 import DND_FILES
-except ImportError:
-    DND_FILES = None  # type: ignore[assignment]
 
 from contact_card import build_contact_card
 from contact_sheet_view import ContactSheetView
 from edl_model import EDLDocument, EDLSegment, load_edl
 from osv_renderer import OpenOSVRenderer, RenderRequest, RenderResult
-from project_store import ProjectDocument, SourceMediaItem, load_project, save_project
+from project_store import (
+    ProjectDocument,
+    SourceMediaItem,
+    load_project,
+    save_project,
+    upsert_source_media,
+)
+from start_view import StartView
+from ui_theme import (
+    FONTS,
+    M3,
+    TIMELINE_PALETTES,
+    MaterialButton,
+    MaterialProgressBar,
+    MaterialSegmentedBar,
+    apply_ttk_styles,
+    extract_clip_thumbnail,
+    make_hairline,
+    make_placeholder_thumb,
+    parse_clip_datetime,
+)
 
-SUPPORTED_MEDIA_EXTS = {".osv", ".mp4", ".mov", ".mkv", ".avi", ".m4v", ".lrf"}
+SUPPORTED_MEDIA_EXTS = {".osv", ".mp4", ".mov", ".m4v", ".mkv", ".avi"}
+IGNORED_DIR_NAMES = {
+    "finalclip",
+    "storyboard",
+    "contactsheets",
+    "thumbnail",
+    ".git",
+    "__pycache__",
+    "$recycle.bin",
+    "system volume information",
+}
+
+STATE_FILE = Path(__file__).resolve().parent / ".osv_agent_edit_state.json"
+THUMB_CACHE_DIR = Path(__file__).resolve().parent / ".thumb_cache"
+
+CARD_THUMB_W = 168
+CARD_THUMB_H = 94
 
 
-BG = "#12141a"
-PANEL = "#1b1f29"
-CARD = "#232836"
-BORDER = "#2e3546"
-TEXT = "#eaeef5"
-MUTED = "#9aa8bc"
-ACCENT = "#5ea1ff"
-PLAYHEAD = "#ff5c5c"
+def _load_app_state() -> dict[str, Any]:
+    if not STATE_FILE.is_file():
+        return {}
+    try:
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
 
-# Distinct color palettes grouped by EDL index on the timeline
-EDL_PALETTES = [
-    ("#2f5d8a", "#3c72a6"),
-    ("#356e62", "#428576"),
-    ("#6b4f82", "#81619c"),
-    ("#82643a", "#997748"),
-    ("#476b4c", "#58825d"),
-    ("#7a4559", "#94566d"),
-]
+
+def _save_app_state(state: dict[str, Any]) -> None:
+    try:
+        STATE_FILE.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _fmt_duration(sec: float | None) -> str:
+    if sec is None:
+        return "—"
+    total = max(0, int(round(sec)))
+    m, s = divmod(total, 60)
+    h, m = divmod(m, 60)
+    if h:
+        return f"{h}h {m:02d}m"
+    if m:
+        return f"{m}m {s:02d}s"
+    return f"{s}s"
+
+
+def _scan_working_folder(folder: Path) -> list[Path]:
+    found: list[Path] = []
+    try:
+        for entry in sorted(folder.iterdir(), key=lambda p: p.name.lower()):
+            if entry.is_dir():
+                if entry.name.lower() in IGNORED_DIR_NAMES:
+                    continue
+                found.extend(_scan_working_folder(entry))
+            elif entry.is_file():
+                ext = entry.suffix.lower()
+                if ext == ".lrf":
+                    continue
+                if ext in SUPPORTED_MEDIA_EXTS:
+                    found.append(entry)
+    except PermissionError:
+        pass
+    return found
+
+
+def _status_badge_style(status: str) -> tuple[str, str, str]:
+    s = (status or "pending").lower()
+    if s == "analyzing":
+        return ("Analyzing…", M3["primary_container"], M3["primary"])
+    if s == "ready":
+        return ("Ready", M3["success_container"], M3["success"])
+    if s == "ready_warn":
+        return ("Warn", M3["warning_container"], M3["warning"])
+    if s == "error":
+        return ("Error", M3["error_container"], M3["error"])
+    return ("Queued", M3["surface_highest"], M3["on_surface_muted"])
+
+
+class SourceCard(tk.Frame):
+    """Flat Material 3 card: 16:9 thumbnail, compact date/time, inline status badge."""
+
+    def __init__(
+        self,
+        parent: tk.Widget,
+        index: int,
+        src: SourceMediaItem,
+        on_select: Any,
+        thumb_photo: ImageTk.PhotoImage | None = None,
+    ) -> None:
+        self.index = index
+        self.src = src
+        self._on_select = on_select
+        self._thumb_photo = thumb_photo
+
+        super().__init__(
+            parent,
+            bg=M3["surface_high"],
+            highlightthickness=1,
+            highlightbackground=M3["outline_variant"],
+            cursor="hand2",
+        )
+        self._build()
+
+    def _build(self) -> None:
+        self._thumb_lbl = tk.Label(
+            self,
+            bg=M3["scrim"],
+            bd=0,
+            highlightthickness=0,
+            width=CARD_THUMB_W,
+            height=CARD_THUMB_H,
+            cursor="hand2",
+        )
+        if self._thumb_photo is not None:
+            self._thumb_lbl.configure(image=self._thumb_photo)
+        self._thumb_lbl.pack(fill=tk.X)
+
+        meta = tk.Frame(self, bg=M3["surface_high"], padx=8, pady=6)
+        meta.pack(fill=tk.X)
+
+        date_str, time_str = parse_clip_datetime(self.src.file_path)
+
+        row1 = tk.Frame(meta, bg=M3["surface_high"])
+        row1.pack(fill=tk.X)
+        date_lbl = tk.Label(row1, text=date_str, bg=M3["surface_high"], fg=M3["on_surface"], font=FONTS["body_bold"], anchor=tk.W, cursor="hand2")
+        date_lbl.pack(side=tk.LEFT)
+
+        b_txt, b_bg, b_fg = _status_badge_style(self.src.status)
+        self._badge = tk.Label(row1, text=b_txt, bg=b_bg, fg=b_fg, font=("Segoe UI", 7, "bold"), padx=6, pady=1, cursor="hand2")
+        self._badge.pack(side=tk.RIGHT)
+
+        row2 = tk.Frame(meta, bg=M3["surface_high"])
+        row2.pack(fill=tk.X, pady=(2, 0))
+        time_lbl = tk.Label(row2, text=time_str, bg=M3["surface_high"], fg=M3["on_surface_muted"], font=FONTS["caption"], anchor=tk.W, cursor="hand2")
+        time_lbl.pack(side=tk.LEFT)
+        self._dur_lbl = tk.Label(row2, text=_fmt_duration(self.src.duration_sec), bg=M3["surface_high"], fg=M3["on_surface_dim"], font=FONTS["mono_sm"], anchor=tk.E, cursor="hand2")
+        self._dur_lbl.pack(side=tk.RIGHT)
+
+        for w in (self, self._thumb_lbl, meta, row1, row2, date_lbl, time_lbl, self._dur_lbl, self._badge):
+            w.bind("<Button-1>", lambda _e: self._on_select(self.index))
+
+    def update_state(self, src: SourceMediaItem, selected: bool) -> None:
+        self.src = src
+        b_txt, b_bg, b_fg = _status_badge_style(src.status)
+        self._badge.configure(text=b_txt, bg=b_bg, fg=b_fg)
+        self._dur_lbl.configure(text=_fmt_duration(src.duration_sec))
+        if src.status == "analyzing":
+            self.configure(highlightbackground=M3["primary"], highlightthickness=2)
+        elif selected:
+            self.configure(highlightbackground=M3["primary_hover"], highlightthickness=2)
+        else:
+            self.configure(highlightbackground=M3["outline_variant"], highlightthickness=1)
+
+    def set_thumbnail(self, photo: ImageTk.PhotoImage) -> None:
+        self._thumb_photo = photo
+        self._thumb_lbl.configure(image=photo)
 
 
 class OSVAgentEditApp:
     def __init__(self, root: tk.Tk, initial_path: str | None = None) -> None:
         self.root = root
-        self.root.title("OSVAgentEdit — Multi-EDL OpenOSV Project Editor")
-        self.root.geometry("1320x800")
-        self.root.minsize(980, 640)
-        self.root.configure(bg=BG)
+        self.root.title("OSVAgentEdit")
+        self.root.geometry("1380x840")
+        self.root.minsize(1024, 680)
+        apply_ttk_styles(self.root)
 
         self.project = ProjectDocument()
-        self.selected_edl_idx: int = -1
-        self.selected_sec_idx: int = -1
-        self.playhead_sec: float = 0.0
-        self._req_id: int = 0
-        self._current_image_path: str | None = None
+        self.selected_edl_idx = -1
+        self.selected_sec_idx = -1
+        self.selected_src_idx = -1
+        self.playhead_sec = 0.0
+        self._req_id = 0
         self._photo: ImageTk.PhotoImage | None = None
+        self._current_image: Image.Image | None = None
         self._scrub_after_id: str | None = None
         self._updating_controls = False
-        self._tree_item_map: dict[str, tuple[int, int]] = {}  # iid -> (edl_idx, sec_idx or -1)
+
+        self._tree_item_map: dict[str, tuple[int, int]] = {}
         self._sec_to_iid: dict[tuple[int, int], str] = {}
-        self.selected_src_idx: int = -1
-        self._src_iid_to_idx: dict[str, int] = {}
+        self._source_cards: dict[int, SourceCard] = {}
+        self._thumb_images: dict[str, Image.Image] = {}
+        self._thumb_photos: dict[str, ImageTk.PhotoImage] = {}
+
         self._analyzing_sources = False
+        self._analysis_total = 0
+        self._analysis_done = 0
+        self._analysis_current_path = ""
+        self._analysis_step_msg = ""
+        self._analysis_stop = False
+        self._sources_hovering = False
 
         self.renderer = OpenOSVRenderer(on_result=self._on_render_result_bg)
 
-        self._setup_styles()
-        self._build_layout()
+        self._root_container = tk.Frame(self.root, bg=M3["bg"])
+        self._root_container.pack(fill=tk.BOTH, expand=True)
+
+        self._start_view = StartView(
+            self._root_container,
+            get_state=_load_app_state,
+            save_state=_save_app_state,
+            on_open_project=self.load_project_file,
+            on_project_created=self._on_project_created,
+        )
+        self._workspace_view = tk.Frame(self._root_container, bg=M3["bg"])
+        self._build_workspace_ui()
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.root.bind("<Left>", lambda _e: self._step_sec(-1.0))
-        self.root.bind("<Right>", lambda _e: self._step_sec(1.0))
+        self.root.bind("<Left>", lambda _e: self._on_key_step(-1.0))
+        self.root.bind("<Right>", lambda _e: self._on_key_step(1.0))
         self.root.bind("<Control-o>", lambda _e: self._open_project_dialog())
         self.root.bind("<Control-s>", lambda _e: self._save_project())
 
-        if initial_path and Path(initial_path).is_file():
-            p = Path(initial_path)
-            if p.suffix.lower() == ".duckdb":
-                self.load_project_file(str(p))
-            else:
-                self.add_edl_files([str(p)])
+        if initial_path and Path(initial_path).is_file() and Path(initial_path).suffix.lower() == ".duckdb":
+            self.load_project_file(str(Path(initial_path).resolve()))
         else:
-            # Load sample EDL(s) if available so user sees the tree immediately
-            sample = Path(r"E:\Osaka2026\FinalClip\test_0011\reframe_plan.json")
-            if sample.is_file():
-                self.add_edl_files([str(sample)])
+            self._show_start_view()
+
+    def _show_start_view(self) -> None:
+        self._workspace_view.pack_forget()
+        self._start_view.refresh_last_project()
+        self._start_view.pack(fill=tk.BOTH, expand=True)
+
+    def _show_workspace_view(self) -> None:
+        self._start_view.pack_forget()
+        self._workspace_view.pack(fill=tk.BOTH, expand=True)
         self._update_tool_status()
+        self._update_project_header()
 
-    def _setup_styles(self) -> None:
-        style = ttk.Style(self.root)
-        try:
-            style.theme_use("clam")
-        except tk.TclError:
-            pass
-        style.configure(".", background=PANEL, foreground=TEXT, fieldbackground=CARD)
-        style.configure("TFrame", background=PANEL)
-        style.configure("TLabel", background=PANEL, foreground=TEXT, font=("Segoe UI", 9))
-        style.configure("Muted.TLabel", background=PANEL, foreground=MUTED, font=("Segoe UI", 9))
-        style.configure("Header.TLabel", background=PANEL, foreground=ACCENT, font=("Segoe UI", 10, "bold"))
-        style.configure("TButton", background=CARD, foreground=TEXT, borderwidth=1, padding=(8, 4))
-        style.map("TButton", background=[("active", "#323a4f")])
-        style.configure("Accent.TButton", background="#2d5f9a", foreground="#ffffff", padding=(10, 4))
-        style.map("Accent.TButton", background=[("active", "#3b76bd")])
-        style.configure("TCheckbutton", background=PANEL, foreground=TEXT)
-        style.map("TCheckbutton", background=[("active", PANEL)])
+    def _on_project_created(self, proj: ProjectDocument) -> None:
+        self.project = proj
+        self._reset_workspace_state()
+        self._show_workspace_view()
 
-        style.configure(
-            "Dark.Treeview",
-            background=CARD,
-            foreground=TEXT,
-            fieldbackground=CARD,
-            borderwidth=0,
-            rowheight=24,
-            font=("Consolas", 9),
-        )
-        style.map(
-            "Dark.Treeview",
-            background=[("selected", "#2d5f9a")],
-            foreground=[("selected", "#ffffff")],
-        )
-        style.configure(
-            "Dark.Treeview.Heading",
-            background=PANEL,
-            foreground=MUTED,
-            relief="flat",
-            font=("Segoe UI", 8, "bold"),
-        )
-        style.configure("Dark.TNotebook", background=PANEL, borderwidth=0)
-        style.configure(
-            "Dark.TNotebook.Tab",
-            background=CARD,
-            foreground=MUTED,
-            padding=(12, 5),
-            font=("Segoe UI", 9, "bold"),
-        )
-        style.map(
-            "Dark.TNotebook.Tab",
-            background=[("selected", "#2d5f9a")],
-            foreground=[("selected", "#ffffff")],
-        )
+    # ==================================================================
+    # Main 4-Zone Workspace: Sources | Preview | Storyboard / Timeline
+    # ==================================================================
+    def _build_workspace_ui(self) -> None:
+        view = self._workspace_view
 
-    def _build_layout(self) -> None:
-        # Top toolbar
-        toolbar = ttk.Frame(self.root, padding=(10, 8))
-        toolbar.pack(side=tk.TOP, fill=tk.X)
+        appbar = tk.Frame(view, bg=M3["surface_container"], height=52, padx=14)
+        appbar.pack(side=tk.TOP, fill=tk.X)
+        appbar.pack_propagate(False)
 
-        ttk.Button(toolbar, text="Open Project…", command=self._open_project_dialog).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(toolbar, text="Save Project", style="Accent.TButton", command=self._save_project).pack(side=tk.LEFT, padx=(0, 10))
-        ttk.Button(toolbar, text="Add EDL…", command=self._add_edl_dialog).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(toolbar, text="Remove EDL", command=self._remove_selected_edl).pack(side=tk.LEFT, padx=(0, 12))
-        ttk.Button(toolbar, text="Set osvpy.dll…", command=self._pick_osvpy_dll).pack(side=tk.LEFT, padx=(0, 12))
+        MaterialButton(appbar, text="← Home", variant="text", height=30, padx=10, bg=M3["surface_container"], command=self._on_home_clicked).pack(side=tk.LEFT, padx=(0, 8))
+        tk.Label(appbar, text="OSVAgentEdit", bg=M3["surface_container"], fg=M3["on_surface"], font=FONTS["title"]).pack(side=tk.LEFT)
+        tk.Label(appbar, text=" / ", bg=M3["surface_container"], fg=M3["on_surface_dim"], font=FONTS["body"]).pack(side=tk.LEFT)
 
-        ttk.Label(toolbar, text="Preview:").pack(side=tk.LEFT, padx=(0, 4))
-        self.size_var = tk.StringVar(value="640x360")
-        size_cb = ttk.Combobox(toolbar, textvariable=self.size_var, values=("480x270", "640x360", "960x540"), width=9, state="readonly")
-        size_cb.pack(side=tk.LEFT, padx=(0, 10))
-        size_cb.bind("<<ComboboxSelected>>", lambda _e: self._schedule_render(immediate=True))
+        self._proj_title_var = tk.StringVar(value="Untitled Project")
+        tk.Label(appbar, textvariable=self._proj_title_var, bg=M3["surface_container"], fg=M3["primary"], font=FONTS["title_sm"]).pack(side=tk.LEFT)
 
-        self.use_proxy_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(toolbar, text="Prefer .LRF proxy", variable=self.use_proxy_var, command=lambda: self._schedule_render(immediate=True)).pack(side=tk.LEFT, padx=(0, 10))
+        self._proj_meta_var = tk.StringVar(value="")
+        tk.Label(appbar, textvariable=self._proj_meta_var, bg=M3["surface_container"], fg=M3["on_surface_muted"], font=FONTS["caption"]).pack(side=tk.LEFT, padx=(12, 0))
 
-        ttk.Button(toolbar, text="Clear Cache", command=self._clear_cache).pack(side=tk.LEFT, padx=(0, 10))
+        self._dll_btn = MaterialButton(appbar, text="osvpy.dll", variant="outlined", height=28, padx=10, bg=M3["surface_container"], command=self._pick_osvpy_dll)
+        self._dll_btn.pack(side=tk.RIGHT, padx=(8, 0))
+        MaterialButton(appbar, text="Save", variant="filled", height=30, padx=16, bg=M3["surface_container"], command=self._save_project).pack(side=tk.RIGHT, padx=(8, 0))
+        self._add_edl_btn = MaterialButton(appbar, text="Add EDL…", variant="tonal", height=30, padx=14, bg=M3["surface_container"], command=self._add_edl_dialog)
+        self._add_edl_btn.pack(side=tk.RIGHT, padx=(8, 0))
 
-        self.tool_status_var = tk.StringVar(value="")
-        ttk.Label(toolbar, textvariable=self.tool_status_var, style="Muted.TLabel").pack(side=tk.RIGHT)
+        self._global_status_var = tk.StringVar(value="")
+        tk.Label(appbar, textvariable=self._global_status_var, bg=M3["surface_container"], fg=M3["on_surface_muted"], font=FONTS["caption"]).pack(side=tk.RIGHT, padx=(0, 10))
 
-        # Main vertical split: (Left+Right) / Timeline
-        main_vpane = tk.PanedWindow(self.root, orient=tk.VERTICAL, bg=BG, sashwidth=6, sashrelief=tk.FLAT, bd=0)
-        main_vpane.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
+        make_hairline(view, "h").pack(side=tk.TOP, fill=tk.X)
 
-        top_hpane = tk.PanedWindow(main_vpane, orient=tk.HORIZONTAL, bg=BG, sashwidth=6, sashrelief=tk.FLAT, bd=0)
-        main_vpane.add(top_hpane, minsize=340, stretch="always")
+        main_vpane = tk.PanedWindow(view, orient=tk.VERTICAL, bg=M3["bg"], sashwidth=5, sashrelief=tk.FLAT, bd=0)
+        main_vpane.pack(fill=tk.BOTH, expand=True, padx=6, pady=6)
 
-        # LEFT PANEL — Tabbed Sources & EDL
-        left_host = ttk.Frame(top_hpane, padding=6)
-        top_hpane.add(left_host, minsize=340, width=430)
+        top_hpane = tk.PanedWindow(main_vpane, orient=tk.HORIZONTAL, bg=M3["bg"], sashwidth=5, sashrelief=tk.FLAT, bd=0)
+        main_vpane.add(top_hpane, minsize=360, stretch="always")
 
-        self.project_status_var = tk.StringVar(value="Untitled Project (unsaved)")
-        ttk.Label(left_host, textvariable=self.project_status_var, style="Muted.TLabel").pack(anchor=tk.W, padx=4, pady=(2, 6))
+        # --- LEFT: SOURCES ---
+        src_panel = tk.Frame(top_hpane, bg=M3["surface_container"], highlightthickness=1, highlightbackground=M3["outline_variant"])
+        top_hpane.add(src_panel, minsize=360, width=400)
 
-        self.left_notebook = ttk.Notebook(left_host, style="Dark.TNotebook")
-        self.left_notebook.pack(fill=tk.BOTH, expand=True)
+        src_hdr = tk.Frame(src_panel, bg=M3["surface_container"], padx=14, pady=10)
+        src_hdr.pack(fill=tk.X)
+        tk.Label(src_hdr, text="SOURCES", bg=M3["surface_container"], fg=M3["primary"], font=FONTS["label"]).pack(side=tk.LEFT)
+        self._src_count_var = tk.StringVar(value="0 clips")
+        tk.Label(src_hdr, textvariable=self._src_count_var, bg=M3["surface_container"], fg=M3["on_surface_muted"], font=FONTS["caption"]).pack(side=tk.RIGHT)
 
-        # --- TAB 1: SOURCES (File picker + drag/drop + Whisper contact card) ---
-        src_frame = ttk.Frame(self.left_notebook, padding=8)
-        self.left_notebook.add(src_frame, text="Sources")
+        folder_box = tk.Frame(src_panel, bg=M3["surface_container"], padx=14)
+        folder_box.pack(fill=tk.X, pady=(0, 8))
+        self._select_folder_btn = MaterialButton(folder_box, text="Select Working Folder…", variant="tonal", height=34, padx=14, bg=M3["surface_container"], command=self._select_working_folder_dialog)
+        self._select_folder_btn.pack(side=tk.LEFT)
+        self._reanalyze_btn = MaterialButton(folder_box, text="Re-analyze", variant="text", height=34, padx=10, bg=M3["surface_container"], command=self._reanalyze_selected_source)
+        self._reanalyze_btn.pack(side=tk.RIGHT)
 
-        src_btns = ttk.Frame(src_frame)
-        src_btns.pack(fill=tk.X, pady=(0, 6))
-        ttk.Button(src_btns, text="Add Files…", command=self._add_source_files_dialog).pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Button(src_btns, text="Add Folder…", command=self._add_source_folder_dialog).pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Button(src_btns, text="Remove", command=self._remove_selected_source).pack(side=tk.LEFT, padx=(0, 6))
-        self.analyze_btn = ttk.Button(src_btns, text="Analyze (Whisper)", style="Accent.TButton", command=self._analyze_sources_clicked)
-        self.analyze_btn.pack(side=tk.RIGHT)
+        self._working_folder_var = tk.StringVar(value="No folder selected")
+        tk.Label(src_panel, textvariable=self._working_folder_var, bg=M3["surface_container"], fg=M3["on_surface_dim"], font=FONTS["mono_sm"], anchor=tk.W, padx=14, wraplength=360, justify=tk.LEFT).pack(fill=tk.X, pady=(0, 6))
 
-        dnd_hint = (
-            "Drop .OSV / .MP4 / .MOV files or folders here\n(or click to browse)"
-            if DND_FILES is not None and hasattr(self.root, "drop_target_register")
-            else "Click to browse .OSV / .MP4 / .MOV files\n(install tkinterdnd2 to enable drag & drop)"
-        )
-        self.drop_zone = tk.Label(
-            src_frame,
-            text=dnd_hint,
-            bg=CARD,
-            fg=MUTED,
-            relief=tk.FLAT,
-            highlightthickness=1,
-            highlightbackground=ACCENT if DND_FILES is not None else BORDER,
-            pady=10,
-            cursor="hand2",
-            font=("Segoe UI", 8),
-        )
-        self.drop_zone.pack(fill=tk.X, pady=(0, 6))
-        self.drop_zone.bind("<Button-1>", lambda _e: self._add_source_files_dialog())
+        bar_frame = tk.Frame(src_panel, bg=M3["surface_container"], padx=14)
+        bar_frame.pack(fill=tk.X, pady=(0, 6))
+        self._analysis_progress = MaterialProgressBar(bar_frame, height=4, bg=M3["surface_container"])
+        self._analysis_progress.pack(fill=tk.X)
+        self._analysis_summary_var = tk.StringVar(value="")
+        tk.Label(bar_frame, textvariable=self._analysis_summary_var, bg=M3["surface_container"], fg=M3["on_surface_muted"], font=FONTS["caption"], anchor=tk.W).pack(fill=tk.X, pady=(4, 0))
 
-        src_tree_container = ttk.Frame(src_frame)
-        src_tree_container.pack(fill=tk.BOTH, expand=True)
+        make_hairline(src_panel, "h").pack(fill=tk.X)
 
-        self.src_tree = ttk.Treeview(
-            src_tree_container,
-            style="Dark.Treeview",
-            columns=("dur", "speech", "silence", "status"),
-            show="tree headings",
-            selectmode="extended",
-        )
-        self.src_tree.heading("#0", text="Source File", anchor=tk.W)
-        self.src_tree.heading("dur", text="Dur", anchor=tk.E)
-        self.src_tree.heading("speech", text="Speech", anchor=tk.E)
-        self.src_tree.heading("silence", text="Silence", anchor=tk.E)
-        self.src_tree.heading("status", text="Status", anchor=tk.CENTER)
-        self.src_tree.column("#0", width=165, stretch=True)
-        self.src_tree.column("dur", width=50, anchor=tk.E, stretch=False)
-        self.src_tree.column("speech", width=52, anchor=tk.E, stretch=False)
-        self.src_tree.column("silence", width=52, anchor=tk.E, stretch=False)
-        self.src_tree.column("status", width=66, anchor=tk.CENTER, stretch=False)
-        self.src_tree.tag_configure("ready", foreground="#86efac")
-        self.src_tree.tag_configure("ready_warn", foreground="#fcd34d")
-        self.src_tree.tag_configure("error", foreground="#fca5a5")
-        self.src_tree.tag_configure("analyzing", foreground=ACCENT)
-        self.src_tree.tag_configure("pending", foreground=TEXT)
+        grid_host = tk.Frame(src_panel, bg=M3["surface"])
+        grid_host.pack(fill=tk.BOTH, expand=True)
+        self._src_canvas = tk.Canvas(grid_host, bg=M3["surface"], highlightthickness=0, bd=0)
+        src_vsb = ttk.Scrollbar(grid_host, orient=tk.VERTICAL, style="M3.Vertical.TScrollbar", command=self._src_canvas.yview)
+        self._src_canvas.configure(yscrollcommand=src_vsb.set)
+        self._src_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        src_vsb.pack(side=tk.RIGHT, fill=tk.Y)
 
-        src_sb = ttk.Scrollbar(src_tree_container, orient=tk.VERTICAL, command=self.src_tree.yview)
-        self.src_tree.configure(yscrollcommand=src_sb.set)
-        self.src_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        src_sb.pack(side=tk.RIGHT, fill=tk.Y)
-        self.src_tree.bind("<<TreeviewSelect>>", self._on_source_select)
+        self._src_inner = tk.Frame(self._src_canvas, bg=M3["surface"], padx=10, pady=10)
+        self._src_win_id = self._src_canvas.create_window((0, 0), window=self._src_inner, anchor=tk.NW)
+        self._src_inner.bind("<Configure>", lambda _e: self._src_canvas.configure(scrollregion=self._src_canvas.bbox("all")))
+        self._src_canvas.bind("<Configure>", lambda e: self._src_canvas.itemconfigure(self._src_win_id, width=max(200, int(e.width))))
+        self._src_canvas.bind("<Enter>", lambda _e: self._set_sources_hover(True))
+        self._src_canvas.bind("<Leave>", lambda _e: self._set_sources_hover(False))
+        self._src_inner.bind("<Enter>", lambda _e: self._set_sources_hover(True))
+        self._src_inner.bind("<Leave>", lambda _e: self._set_sources_hover(False))
+        self._src_canvas.bind_all("<MouseWheel>", self._on_sources_mousewheel, add="+")
 
-        if DND_FILES is not None and hasattr(self.drop_zone, "drop_target_register"):
-            for widget in (self.drop_zone, self.src_tree):
-                try:
-                    widget.drop_target_register(DND_FILES)
-                    widget.dnd_bind("<<Drop>>", self._on_drop_files)
-                except tk.TclError:
-                    pass
+        # --- CENTER: PREVIEW & CONTACT SHEET ---
+        center_panel = tk.Frame(top_hpane, bg=M3["surface_container"], highlightthickness=1, highlightbackground=M3["outline_variant"])
+        top_hpane.add(center_panel, minsize=460, stretch="always")
 
-        self.source_status_var = tk.StringVar(value="0 source clip(s)")
-        ttk.Label(src_frame, textvariable=self.source_status_var, style="Muted.TLabel").pack(anchor=tk.W, pady=(6, 3))
-
-        self.src_details_text = tk.Text(
-            src_frame,
-            height=9,
-            wrap=tk.WORD,
-            bg=CARD,
-            fg="#d5deec",
-            borderwidth=0,
-            highlightthickness=1,
-            highlightbackground=BORDER,
-            font=("Consolas", 8),
-            padx=8,
-            pady=6,
-            state=tk.DISABLED,
-        )
-        self.src_details_text.pack(fill=tk.X)
-
-        # --- TAB 2: EDL (Existing EDL Tree & Section details) ---
-        left_frame = ttk.Frame(self.left_notebook, padding=8)
-        self.left_notebook.add(left_frame, text="EDL")
-
-        ttk.Label(left_frame, text="PROJECT / EDL SECTIONS", style="Header.TLabel").pack(anchor=tk.W, pady=(0, 6))
-
-        tree_container = ttk.Frame(left_frame)
-        tree_container.pack(fill=tk.BOTH, expand=True)
-
-        self.tree = ttk.Treeview(
-            tree_container,
-            style="Dark.Treeview",
-            columns=("meta",),
-            show="tree headings",
-            selectmode="browse",
-        )
-        self.tree.heading("#0", text="EDL / Section", anchor=tk.W)
-        self.tree.heading("meta", text="Dur / Reframe", anchor=tk.E)
-        self.tree.column("#0", width=220, stretch=True)
-        self.tree.column("meta", width=115, anchor=tk.E, stretch=False)
-
-        self.tree.tag_configure("edl_node", foreground=ACCENT, font=("Segoe UI", 9, "bold"))
-        self.tree.tag_configure("sec_node", foreground=TEXT, font=("Consolas", 9))
-
-        sb = ttk.Scrollbar(tree_container, orient=tk.VERTICAL, command=self.tree.yview)
-        self.tree.configure(yscrollcommand=sb.set)
-        self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        sb.pack(side=tk.RIGHT, fill=tk.Y)
-        self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
-
-        ttk.Label(left_frame, text="Section details", style="Muted.TLabel").pack(anchor=tk.W, pady=(10, 4))
-        self.details_text = tk.Text(
-            left_frame,
-            height=7,
-            wrap=tk.WORD,
-            bg=CARD,
-            fg="#d5deec",
-            borderwidth=0,
-            highlightthickness=1,
-            highlightbackground=BORDER,
-            font=("Segoe UI", 9),
-            padx=8,
-            pady=6,
-            state=tk.DISABLED,
-        )
-        self.details_text.pack(fill=tk.X)
-
-        # RIGHT PANEL — Tabbed Preview & Native Contact Sheet
-        right_host = ttk.Frame(top_hpane, padding=6)
-        top_hpane.add(right_host, minsize=500)
-
-        self.right_notebook = ttk.Notebook(right_host, style="Dark.TNotebook")
-        self.right_notebook.pack(fill=tk.BOTH, expand=True)
-
-        right_frame = ttk.Frame(self.right_notebook, padding=8)
-        self.right_notebook.add(right_frame, text="Preview")
-
-        self.contact_sheet_view = ContactSheetView(
-            self.right_notebook,
-            get_dll_path=lambda: self.renderer.dll_path,
-        )
-        self.right_notebook.add(self.contact_sheet_view, text="Contact Sheet")
-
-        hdr_row = ttk.Frame(right_frame)
-        hdr_row.pack(fill=tk.X, pady=(0, 6))
-        ttk.Label(hdr_row, text="PREVIEW", style="Header.TLabel").pack(side=tk.LEFT)
+        center_hdr = tk.Frame(center_panel, bg=M3["surface_container"], padx=12)
+        center_hdr.pack(fill=tk.X)
+        self._center_tabs = MaterialSegmentedBar(center_hdr, tabs=[("preview", "PREVIEW"), ("contact", "CONTACT SHEET")], on_change=self._switch_center_tab, bg=M3["surface_container"])
+        self._center_tabs.pack(side=tk.LEFT)
         self.render_status_var = tk.StringVar(value="Idle")
-        ttk.Label(hdr_row, textvariable=self.render_status_var, style="Muted.TLabel").pack(side=tk.RIGHT)
+        tk.Label(center_hdr, textvariable=self.render_status_var, bg=M3["surface_container"], fg=M3["on_surface_muted"], font=FONTS["caption"]).pack(side=tk.RIGHT, pady=8)
 
-        self.preview_canvas = tk.Canvas(right_frame, bg="#0b0d12", highlightthickness=1, highlightbackground=BORDER)
+        make_hairline(center_panel, "h").pack(fill=tk.X)
+
+        self._center_stack = tk.Frame(center_panel, bg=M3["surface"])
+        self._center_stack.pack(fill=tk.BOTH, expand=True)
+
+        self._preview_pane = tk.Frame(self._center_stack, bg=M3["surface"], padx=12, pady=12)
+        self._preview_pane.pack(fill=tk.BOTH, expand=True)
+
+        self.preview_canvas = tk.Canvas(self._preview_pane, bg=M3["scrim"], highlightthickness=1, highlightbackground=M3["outline_variant"])
         self.preview_canvas.pack(fill=tk.BOTH, expand=True)
-        self.preview_canvas.bind("<Configure>", lambda _e: self._redraw_preview_image())
+        self.preview_canvas.bind("<Configure>", lambda _e: self._redraw_preview_canvas())
 
-        ctrl_frame = ttk.Frame(right_frame, padding=(0, 8, 0, 0))
-        ctrl_frame.pack(fill=tk.X)
-
+        ctrl = tk.Frame(self._preview_pane, bg=M3["surface"], pady=10)
+        ctrl.pack(fill=tk.X)
         self.yaw_var = tk.DoubleVar(value=180.0)
         self.pitch_var = tk.DoubleVar(value=0.0)
         self.fov_var = tk.DoubleVar(value=115.0)
         self.stab_var = tk.StringVar(value="horizon")
+        self.size_var = tk.StringVar(value="640x360")
+        self.use_proxy_var = tk.BooleanVar(value=True)
 
-        self._add_slider(ctrl_frame, "Yaw", self.yaw_var, -180, 180, 0)
-        self._add_slider(ctrl_frame, "Pitch", self.pitch_var, -90, 90, 1)
-        self._add_slider(ctrl_frame, "FOV", self.fov_var, 50, 140, 2)
+        self._add_slider(ctrl, "Yaw", self.yaw_var, -180, 180, 0)
+        self._add_slider(ctrl, "Pitch", self.pitch_var, -90, 90, 1)
+        self._add_slider(ctrl, "FOV", self.fov_var, 50, 140, 2)
 
-        stab_col = ttk.Frame(ctrl_frame)
-        stab_col.grid(row=0, column=3, sticky="ew", padx=(8, 0))
-        ttk.Label(stab_col, text="Stab", style="Muted.TLabel").pack(anchor=tk.W)
-        stab_cb = ttk.Combobox(
-            stab_col,
-            textvariable=self.stab_var,
-            values=("off", "horizon", "full", "smooth", "smooth-horizon"),
-            width=12,
-            state="readonly",
-        )
+        stab_col = tk.Frame(ctrl, bg=M3["surface"])
+        stab_col.grid(row=0, column=3, sticky="ew", padx=(10, 0))
+        tk.Label(stab_col, text="STAB", bg=M3["surface"], fg=M3["on_surface_dim"], font=("Segoe UI", 7, "bold")).pack(anchor=tk.W)
+        stab_cb = ttk.Combobox(stab_col, textvariable=self.stab_var, values=("off", "horizon", "full", "smooth", "smooth-horizon"), width=11, state="readonly", style="M3.TCombobox")
         stab_cb.pack(anchor=tk.W, pady=(4, 0))
         stab_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_reframe_changed())
 
-        kf_col = ttk.Frame(ctrl_frame)
+        kf_col = tk.Frame(ctrl, bg=M3["surface"])
         kf_col.grid(row=0, column=4, sticky="ew", padx=(10, 0))
         self.kf_status_var = tk.StringVar(value="KF: Static")
-        ttk.Label(kf_col, textvariable=self.kf_status_var, style="Muted.TLabel").pack(anchor=tk.W)
-        kf_btns = ttk.Frame(kf_col)
+        tk.Label(kf_col, textvariable=self.kf_status_var, bg=M3["surface"], fg=M3["on_surface_dim"], font=("Segoe UI", 7, "bold")).pack(anchor=tk.W)
+        kf_btns = tk.Frame(kf_col, bg=M3["surface"])
         kf_btns.pack(anchor=tk.W, pady=(3, 0))
-        ttk.Button(kf_btns, text="+ KF", width=5, command=self._add_or_update_keyframe).pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Button(kf_btns, text="- KF", width=5, command=self._remove_keyframe).pack(side=tk.LEFT)
-
+        MaterialButton(kf_btns, text="+ KF", variant="tonal", height=26, padx=10, bg=M3["surface"], command=self._add_or_update_keyframe).pack(side=tk.LEFT, padx=(0, 4))
+        MaterialButton(kf_btns, text="- KF", variant="outlined", height=26, padx=10, bg=M3["surface"], command=self._remove_keyframe).pack(side=tk.LEFT)
         for c in range(3):
-            ctrl_frame.columnconfigure(c, weight=1)
+            ctrl.columnconfigure(c, weight=1)
 
-        # BOTTOM PANEL — Combined Multi-EDL Timeline
-        bottom_frame = ttk.Frame(main_vpane, padding=10)
-        main_vpane.add(bottom_frame, minsize=195, height=230)
+        self.contact_sheet_view = ContactSheetView(self._center_stack, get_dll_path=lambda: self.renderer.dll_path)
 
-        transport = ttk.Frame(bottom_frame)
-        transport.pack(fill=tk.X, pady=(0, 8))
+        # --- RIGHT: STORYBOARD ---
+        sb_panel = tk.Frame(top_hpane, bg=M3["surface_container"], highlightthickness=1, highlightbackground=M3["outline_variant"])
+        top_hpane.add(sb_panel, minsize=290, width=330)
 
-        ttk.Label(transport, text="EDL TIMELINE", style="Header.TLabel").pack(side=tk.LEFT, padx=(0, 14))
-        ttk.Button(transport, text="|<", width=3, command=lambda: self._set_playhead(0.0)).pack(side=tk.LEFT, padx=2)
-        ttk.Button(transport, text="-1s", width=4, command=lambda: self._step_sec(-1.0)).pack(side=tk.LEFT, padx=2)
-        ttk.Button(transport, text="-1f", width=4, command=lambda: self._step_frames(-1)).pack(side=tk.LEFT, padx=2)
-        ttk.Button(transport, text="+1f", width=4, command=lambda: self._step_frames(1)).pack(side=tk.LEFT, padx=2)
-        ttk.Button(transport, text="+1s", width=4, command=lambda: self._step_sec(1.0)).pack(side=tk.LEFT, padx=2)
-        ttk.Button(transport, text=">|", width=3, command=self._jump_end).pack(side=tk.LEFT, padx=2)
+        sb_hdr = tk.Frame(sb_panel, bg=M3["surface_container"], padx=14, pady=10)
+        sb_hdr.pack(fill=tk.X)
+        tk.Label(sb_hdr, text="STORYBOARD", bg=M3["surface_container"], fg=M3["primary"], font=FONTS["label"]).pack(side=tk.LEFT)
+        self._rm_edl_btn = MaterialButton(sb_hdr, text="Remove", variant="text", height=24, padx=8, bg=M3["surface_container"], command=self._remove_selected_edl)
+        self._rm_edl_btn.pack(side=tk.RIGHT)
+        make_hairline(sb_panel, "h").pack(fill=tk.X)
 
-        self.timecode_var = tk.StringVar(value="00:00.000 / 00:00.000  |  frame —")
-        ttk.Label(transport, textvariable=self.timecode_var, font=("Consolas", 10)).pack(side=tk.RIGHT)
+        self._sb_body = tk.Frame(sb_panel, bg=M3["surface"])
+        self._sb_body.pack(fill=tk.BOTH, expand=True)
 
-        self.timeline_canvas = tk.Canvas(
-            bottom_frame,
-            height=138,
-            bg="#0e1117",
-            highlightthickness=1,
-            highlightbackground=BORDER,
-        )
-        self.timeline_canvas.pack(fill=tk.BOTH, expand=True)
+        self._sb_content = tk.Frame(self._sb_body, bg=M3["surface"], padx=8, pady=8)
+        self._sb_content.pack(fill=tk.BOTH, expand=True)
+
+        tree_host = tk.Frame(self._sb_content, bg=M3["surface_low"])
+        tree_host.pack(fill=tk.BOTH, expand=True)
+        self.tree = ttk.Treeview(tree_host, style="Dark.Treeview", columns=("meta",), show="tree headings", selectmode="browse")
+        self.tree.heading("#0", text="EDL / Beat", anchor=tk.W)
+        self.tree.heading("meta", text="Dur / Reframe", anchor=tk.E)
+        self.tree.column("#0", width=185, stretch=True)
+        self.tree.column("meta", width=105, anchor=tk.E, stretch=False)
+        self.tree.tag_configure("edl_node", foreground=M3["primary"], font=FONTS["body_bold"])
+        self.tree.tag_configure("sec_node", foreground=M3["on_surface"], font=FONTS["mono_sm"])
+        sb_scroll = ttk.Scrollbar(tree_host, orient=tk.VERTICAL, style="M3.Vertical.TScrollbar", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb_scroll.set)
+        self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sb_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
+
+        tk.Label(self._sb_content, text="SEGMENT DETAILS", bg=M3["surface"], fg=M3["on_surface_dim"], font=("Segoe UI", 7, "bold")).pack(anchor=tk.W, pady=(10, 4))
+        self.details_text = tk.Text(self._sb_content, height=7, wrap=tk.WORD, bg=M3["surface_low"], fg=M3["on_surface"], borderwidth=0, highlightthickness=1, highlightbackground=M3["outline_variant"], font=FONTS["caption"], padx=10, pady=8, state=tk.DISABLED)
+        self.details_text.pack(fill=tk.X)
+
+        self._sb_lock = tk.Frame(self._sb_body, bg=M3["surface"], padx=24, pady=24)
+        tk.Label(self._sb_lock, text="Analyzing Sources", bg=M3["surface"], fg=M3["on_surface"], font=FONTS["title"]).pack(pady=(60, 6))
+        self._sb_lock_msg = tk.Label(self._sb_lock, text="Storyboard unlocks once every clip finishes analysis.", bg=M3["surface"], fg=M3["on_surface_muted"], font=FONTS["caption"], wraplength=240, justify=tk.CENTER)
+        self._sb_lock_msg.pack()
+
+        # --- BOTTOM: SINGLE-TRACK TIMELINE ---
+        tl_panel = tk.Frame(main_vpane, bg=M3["surface_container"], highlightthickness=1, highlightbackground=M3["outline_variant"])
+        main_vpane.add(tl_panel, minsize=185, height=205)
+
+        transport = tk.Frame(tl_panel, bg=M3["surface_container"], padx=14, pady=8)
+        transport.pack(fill=tk.X)
+        tk.Label(transport, text="TIMELINE", bg=M3["surface_container"], fg=M3["primary"], font=FONTS["label"]).pack(side=tk.LEFT, padx=(0, 14))
+        for label, fn in (("|<", lambda: self._set_playhead(0.0)), ("-1s", lambda: self._step_sec(-1.0)), ("-1f", lambda: self._step_frames(-1)), ("+1f", lambda: self._step_frames(1)), ("+1s", lambda: self._step_sec(1.0)), (">|", self._jump_end)):
+            MaterialButton(transport, text=label, variant="tonal", height=26, padx=9, radius=8, bg=M3["surface_container"], command=fn).pack(side=tk.LEFT, padx=2)
+        self.timecode_var = tk.StringVar(value="00:00.000 / 00:00.000")
+        tk.Label(transport, textvariable=self.timecode_var, bg=M3["surface_container"], fg=M3["on_surface"], font=FONTS["mono"]).pack(side=tk.RIGHT)
+
+        make_hairline(tl_panel, "h").pack(fill=tk.X)
+        self.timeline_canvas = tk.Canvas(tl_panel, height=136, bg=M3["surface"], highlightthickness=0, bd=0)
+        self.timeline_canvas.pack(fill=tk.BOTH, expand=True, padx=1, pady=1)
         self.timeline_canvas.bind("<Configure>", lambda _e: self._draw_timeline())
         self.timeline_canvas.bind("<Button-1>", self._on_timeline_pointer)
         self.timeline_canvas.bind("<B1-Motion>", self._on_timeline_pointer)
 
-    def _add_slider(self, parent: ttk.Frame, label: str, var: tk.DoubleVar, lo: float, hi: float, col: int) -> None:
-        box = ttk.Frame(parent)
-        box.grid(row=0, column=col, sticky="ew", padx=(0, 10))
-        top = ttk.Frame(box)
+    def _add_slider(self, parent: tk.Frame, label: str, var: tk.DoubleVar, lo: float, hi: float, col: int) -> None:
+        box = tk.Frame(parent, bg=M3["surface"])
+        box.grid(row=0, column=col, sticky="ew", padx=(0, 12))
+        top = tk.Frame(box, bg=M3["surface"])
         top.pack(fill=tk.X)
-        ttk.Label(top, text=label, style="Muted.TLabel").pack(side=tk.LEFT)
-        val_lbl = ttk.Label(top, text=f"{var.get():.0f}°", font=("Consolas", 9))
+        tk.Label(top, text=label.upper(), bg=M3["surface"], fg=M3["on_surface_dim"], font=("Segoe UI", 7, "bold")).pack(side=tk.LEFT)
+        val_lbl = tk.Label(top, text=f"{var.get():.0f}°", bg=M3["surface"], fg=M3["on_surface"], font=FONTS["mono_sm"])
         val_lbl.pack(side=tk.RIGHT)
 
         def on_slide(_v: str) -> None:
@@ -429,36 +486,68 @@ class OSVAgentEditApp:
             if not self._updating_controls:
                 self._on_reframe_changed()
 
-        scale = tk.Scale(
-            box,
-            from_=lo,
-            to=hi,
-            orient=tk.HORIZONTAL,
-            variable=var,
-            showvalue=False,
-            resolution=1,
-            bg=PANEL,
-            fg=TEXT,
-            troughcolor=CARD,
-            activebackground=ACCENT,
-            highlightthickness=0,
-            bd=0,
-            command=on_slide,
-        )
-        scale.pack(fill=tk.X)
+        tk.Scale(box, from_=lo, to=hi, orient=tk.HORIZONTAL, variable=var, showvalue=False, resolution=1, bg=M3["surface"], fg=M3["primary"], troughcolor=M3["surface_highest"], activebackground=M3["primary_hover"], highlightthickness=0, bd=0, sliderrelief=tk.FLAT, sliderlength=14, width=6, command=on_slide).pack(fill=tk.X)
         var.trace_add("write", lambda *_: val_lbl.configure(text=f"{var.get():.0f}°"))
+
+    def _switch_center_tab(self, tab_key: str) -> None:
+        if tab_key == "contact":
+            self._preview_pane.pack_forget()
+            self.contact_sheet_view.pack(fill=tk.BOTH, expand=True)
+            if 0 <= self.selected_src_idx < len(self.project.sources):
+                self.contact_sheet_view.show_source(self.project.sources[self.selected_src_idx])
+        else:
+            self.contact_sheet_view.pack_forget()
+            self._preview_pane.pack(fill=tk.BOTH, expand=True)
+            self._redraw_preview_canvas()
+
+    def _set_sources_hover(self, active: bool) -> None:
+        self._sources_hovering = active
+
+    def _on_sources_mousewheel(self, event: tk.Event) -> None:
+        if self._sources_hovering and self._src_canvas.winfo_ismapped() and getattr(event, "delta", 0):
+            self._src_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+    # ==================================================================
+    # Project Load / Save / Blocking Gate
+    # ==================================================================
+    def _reset_workspace_state(self) -> None:
+        self.selected_edl_idx = -1
+        self.selected_sec_idx = -1
+        self.selected_src_idx = -1
+        self.playhead_sec = 0.0
+        self._current_image = None
+        self._analysis_total = 0
+        self._analysis_done = 0
+        self._analysis_current_path = ""
+        self._analysis_step_msg = ""
+        self._set_blocked(False)
+        self._working_folder_var.set(self.project.working_folder or "No folder selected")
+        self._rebuild_sources_grid()
+        self._rebuild_storyboard_tree()
+        self._draw_timeline()
+        self._redraw_preview_canvas()
+        self._update_project_header()
+        self.contact_sheet_view.clear()
+
+    def _update_project_header(self) -> None:
+        self._proj_title_var.set(self.project.name or (self.project.path.stem if self.project.path else "Untitled Project"))
+        n_src = len(self.project.sources)
+        n_ready = sum(1 for s in self.project.sources if s.status in ("ready", "ready_warn"))
+        self._proj_meta_var.set(f"{n_ready}/{n_src} sources ready  ·  {len(self.project.edls)} EDL(s)")
 
     def _update_tool_status(self) -> None:
         if self.renderer.dll_path and Path(self.renderer.dll_path).is_file():
-            self.tool_status_var.set(f"osvpy: {self.renderer.dll_path}")
+            self._dll_btn.set_text("osvpy OK")
+            self._dll_btn.set_variant("outlined")
         else:
-            self.tool_status_var.set("osvpy.dll: NOT FOUND")
+            self._dll_btn.set_text("Set osvpy.dll")
+            self._dll_btn.set_variant("danger")
 
-    def _update_project_status(self) -> None:
-        name = self.project.path.name if self.project.path else f"{self.project.name} (unsaved)"
-        self.project_status_var.set(
-            f"{name} · {len(self.project.sources)} src · {len(self.project.edls)} EDL(s) · {self.project.total_duration_sec:.1f}s"
-        )
+    def _on_home_clicked(self) -> None:
+        if self._analyzing_sources:
+            messagebox.showinfo("Analysis Running", "Wait for all source clips to finish analyzing before leaving the project.")
+            return
+        self._show_start_view()
 
     def _pick_osvpy_dll(self) -> None:
         ftypes = [("osvpy native library", "*.dll")] if sys.platform == "win32" else [("Shared library", "*.so *.dylib"), ("All files", "*")]
@@ -469,60 +558,356 @@ class OSVAgentEditApp:
             self._schedule_render(immediate=True)
 
     def _open_project_dialog(self) -> None:
-        chosen = filedialog.askopenfilename(
-            title="Open DuckDB Project",
-            filetypes=[("DuckDB project", "*.duckdb"), ("All files", "*.*")],
-        )
+        if self._analyzing_sources:
+            return
+        chosen = filedialog.askopenfilename(title="Open DuckDB Project", filetypes=[("DuckDB project", "*.duckdb"), ("All files", "*.*")])
         if chosen:
             self.load_project_file(chosen)
 
     def load_project_file(self, path: str) -> None:
         try:
-            self.project = load_project(path)
+            proj = load_project(path)
         except Exception as exc:
             messagebox.showerror("Failed to open project", str(exc))
             return
-        self.selected_edl_idx = -1
-        self.selected_sec_idx = -1
-        self.selected_src_idx = -1
-        self.playhead_sec = 0.0
-        self._rebuild_sources_tree()
-        self._rebuild_tree()
-        self._update_project_status()
+        state = _load_app_state()
+        state["last_project_path"] = str(Path(path).resolve())
+        state["last_save_dir"] = str(Path(path).resolve().parent)
+        _save_app_state(state)
+
+        self.project = proj
+        self._reset_workspace_state()
+        self._show_workspace_view()
+
         if self.project.edls and self.project.edls[0].segments:
             self._select_section(0, 0, jump_playhead=True)
-        self._draw_timeline()
-        self.render_status_var.set(f"Opened {Path(path).name}")
+
+        self._load_existing_thumbnails_async()
+        pending = [i for i, s in enumerate(self.project.sources) if s.status not in ("ready", "ready_warn")]
+        if pending:
+            self._start_analysis_queue(pending)
+        elif self.project.sources:
+            self._analysis_summary_var.set("All sources analyzed & saved to DuckDB.")
+            self._analysis_progress.set_progress(1.0, M3["success"])
 
     def _save_project(self) -> None:
         target = self.project.path
         if target is None:
-            chosen = filedialog.asksaveasfilename(
-                title="Save Project as DuckDB",
-                defaultextension=".duckdb",
-                filetypes=[("DuckDB project", "*.duckdb"), ("All files", "*.*")],
-            )
+            chosen = filedialog.asksaveasfilename(title="Save Project as DuckDB", defaultextension=".duckdb", filetypes=[("DuckDB project", "*.duckdb"), ("All files", "*.*")])
             if not chosen:
                 return
             target = Path(chosen)
             self.project.name = target.stem
         try:
             out = save_project(self.project, target)
-            self._update_project_status()
-            self.render_status_var.set(f"Saved {out.name}")
+            state = _load_app_state()
+            state["last_project_path"] = str(out.resolve())
+            state["last_save_dir"] = str(out.parent.resolve())
+            _save_app_state(state)
+            self._update_project_header()
+            self._global_status_var.set(f"Saved {out.name}")
         except Exception as exc:
             messagebox.showerror("Save failed", str(exc))
 
+    def _set_blocked(self, blocked: bool) -> None:
+        self._analyzing_sources = blocked
+        self._select_folder_btn.set_enabled(not blocked)
+        self._reanalyze_btn.set_enabled(not blocked)
+        self._add_edl_btn.set_enabled(not blocked)
+        self._rm_edl_btn.set_enabled(not blocked)
+        if blocked:
+            self._sb_content.pack_forget()
+            self._sb_lock.pack(fill=tk.BOTH, expand=True)
+            self._center_tabs.select("preview", notify=False)
+            self.contact_sheet_view.pack_forget()
+            self._preview_pane.pack(fill=tk.BOTH, expand=True)
+        else:
+            self._sb_lock.pack_forget()
+            self._sb_content.pack(fill=tk.BOTH, expand=True)
+        self._draw_timeline()
+        self._redraw_preview_canvas()
+
+    # ==================================================================
+    # Sources Recursive Scan + Card Grid + Auto Whisper Analysis
+    # ==================================================================
+    def _select_working_folder_dialog(self) -> None:
+        if self._analyzing_sources:
+            return
+        initial = self.project.working_folder or ("E:\\" if Path("E:\\").exists() else "D:\\")
+        folder = filedialog.askdirectory(title="Select Working Footage Folder (recursive)", initialdir=initial)
+        if folder:
+            self.load_working_folder(folder)
+
+    def load_working_folder(self, folder_path: str) -> None:
+        folder = Path(folder_path).resolve()
+        if not folder.is_dir():
+            return
+        self.project.working_folder = str(folder)
+        self._working_folder_var.set(str(folder))
+        self._global_status_var.set("Scanning folder…")
+        self.root.update_idletasks()
+
+        discovered = _scan_working_folder(folder)
+        for p in discovered:
+            self.project.add_source(p)
+
+        if self.project.path is not None:
+            try:
+                save_project(self.project, self.project.path)
+            except Exception as exc:
+                self._global_status_var.set(f"DuckDB save error: {exc}")
+
+        self._rebuild_sources_grid()
+        self._update_project_header()
+
+        if not discovered:
+            self._analysis_summary_var.set("No supported video clips (.OSV/.MP4/.MOV) found.")
+            return
+
+        queue_indices = [i for i, s in enumerate(self.project.sources) if s.status not in ("ready", "ready_warn")]
+        if queue_indices:
+            self._global_status_var.set(f"Found {len(discovered)} clip(s) · analyzing {len(queue_indices)}…")
+            self._start_analysis_queue(queue_indices)
+        else:
+            self._global_status_var.set(f"All {len(discovered)} clip(s) already analyzed.")
+            self._analysis_summary_var.set("All sources ready.")
+            self._analysis_progress.set_progress(1.0, M3["success"])
+            self._load_existing_thumbnails_async()
+
+    def _rebuild_sources_grid(self) -> None:
+        for child in self._src_inner.winfo_children():
+            child.destroy()
+        self._source_cards.clear()
+        self._src_inner.columnconfigure(0, weight=1)
+        self._src_inner.columnconfigure(1, weight=1)
+
+        if not self.project.sources:
+            tk.Label(self._src_inner, text="Select a working folder\n(e.g. E:\\Osaka2026)\n\nClips load recursively and analyze\nautomatically into DuckDB.", bg=M3["surface"], fg=M3["on_surface_dim"], font=FONTS["caption"], justify=tk.CENTER, pady=40).grid(row=0, column=0, columnspan=2, sticky="ew")
+            self._src_count_var.set("0 clips")
+            return
+
+        for idx, src in enumerate(self.project.sources):
+            key = src.file_path.lower()
+            photo = self._thumb_photos.get(key)
+            if photo is None:
+                im = self._thumb_images.get(key) or make_placeholder_thumb(CARD_THUMB_W, CARD_THUMB_H, "360" if src.file_path.lower().endswith(".osv") else "VID")
+                photo = ImageTk.PhotoImage(im.resize((CARD_THUMB_W, CARD_THUMB_H), Image.Resampling.BILINEAR))
+                self._thumb_photos[key] = photo
+            card = SourceCard(self._src_inner, idx, src, self._on_source_card_clicked, thumb_photo=photo)
+            r, c = divmod(idx, 2)
+            card.grid(row=r, column=c, padx=4, pady=4, sticky="nsew")
+            card.update_state(src, selected=(idx == self.selected_src_idx))
+            self._source_cards[idx] = card
+
+        n = len(self.project.sources)
+        self._src_count_var.set(f"{n} clip" if n == 1 else f"{n} clips")
+
+    def _on_source_card_clicked(self, idx: int) -> None:
+        if self._analyzing_sources or not (0 <= idx < len(self.project.sources)):
+            return
+        self.selected_src_idx = idx
+        for i, card in self._source_cards.items():
+            card.update_state(self.project.sources[i], selected=(i == idx))
+        src = self.project.sources[idx]
+        if src.contact_card:
+            self._center_tabs.select("contact", notify=False)
+            self._preview_pane.pack_forget()
+            self.contact_sheet_view.pack(fill=tk.BOTH, expand=True)
+            self.contact_sheet_view.show_source(src)
+        elif src.file_path.lower() in self._thumb_images:
+            self._current_image = self._thumb_images[src.file_path.lower()]
+            self._center_tabs.select("preview", notify=True)
+
+    def _reanalyze_selected_source(self) -> None:
+        if self._analyzing_sources:
+            return
+        if not (0 <= self.selected_src_idx < len(self.project.sources)):
+            messagebox.showinfo("Select a Clip", "Click a source card to select it for re-analysis.")
+            return
+        self._start_analysis_queue([self.selected_src_idx], force_reanalyze=True)
+
+    def _load_existing_thumbnails_async(self) -> None:
+        work = [(i, s.file_path) for i, s in enumerate(self.project.sources)]
+        if not work:
+            return
+        wf = Path(self.project.working_folder) if self.project.working_folder else None
+        dll = self.renderer.dll_path
+
+        def worker() -> None:
+            for idx, fp in work:
+                if self._analysis_stop:
+                    return
+                if fp.lower() in self._thumb_images:
+                    continue
+                im = extract_clip_thumbnail(fp, CARD_THUMB_W * 2, CARD_THUMB_H * 2, working_folder=wf, cache_dir=THUMB_CACHE_DIR, dll_path=dll)
+                self._thumb_images[fp.lower()] = im
+                self.root.after(0, lambda i=idx, p=fp, img=im: self._apply_card_thumbnail(i, p, img))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_card_thumbnail(self, idx: int, file_path: str, im: Image.Image) -> None:
+        key = file_path.lower()
+        photo = ImageTk.PhotoImage(im.resize((CARD_THUMB_W, CARD_THUMB_H), Image.Resampling.BILINEAR))
+        self._thumb_photos[key] = photo
+        card = self._source_cards.get(idx)
+        if card is not None and card.winfo_exists():
+            card.set_thumbnail(photo)
+        if self._analyzing_sources and self._analysis_current_path.lower() == key:
+            self._redraw_preview_canvas()
+
+    def _start_analysis_queue(self, indices: list[int], force_reanalyze: bool = False) -> None:
+        if self._analyzing_sources or not indices:
+            return
+        self._analysis_total = len(indices)
+        self._analysis_done = 0
+        self._analysis_step_msg = "Starting…"
+        self._analysis_progress.set_progress(0.0, M3["primary"])
+        self._analysis_summary_var.set(f"Analyzing 0 / {self._analysis_total} clips…")
+        for i in indices:
+            if 0 <= i < len(self.project.sources):
+                self.project.sources[i].status = "pending"
+                if i in self._source_cards:
+                    self._source_cards[i].update_state(self.project.sources[i], selected=(i == self.selected_src_idx))
+        self._set_blocked(True)
+        work = [(i, self.project.sources[i].file_path) for i in indices if 0 <= i < len(self.project.sources)]
+        threading.Thread(target=self._analysis_worker, args=(work, force_reanalyze), daemon=True).start()
+
+    def _analysis_worker(self, work: list[tuple[int, str]], force_reanalyze: bool) -> None:
+        wf = Path(self.project.working_folder) if self.project.working_folder else None
+        dll = self.renderer.dll_path
+        db_path = self.project.path
+
+        for pos, (idx, file_path) in enumerate(work, start=1):
+            if self._analysis_stop:
+                return
+            src_path = Path(file_path)
+            self.root.after(0, lambda i=idx, fp=file_path, p=pos: self._on_clip_analysis_started(i, fp, p))
+
+            try:
+                im = extract_clip_thumbnail(src_path, 640, 360, working_folder=wf, cache_dir=THUMB_CACHE_DIR, dll_path=dll)
+                self._thumb_images[file_path.lower()] = im
+                self.root.after(0, lambda i=idx, fp=file_path, img=im: self._apply_card_thumbnail(i, fp, img))
+            except Exception:
+                pass
+
+            card: dict[str, Any] | None = None
+            cs_json_path: Path | None = (wf / "ContactSheets" / f"{src_path.stem}.json") if wf else None
+            if cs_json_path and not force_reanalyze and cs_json_path.is_file():
+                try:
+                    loaded = json.loads(cs_json_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict) and loaded.get("events"):
+                        card = loaded
+                        self.root.after(0, lambda: self._on_clip_progress("Loaded existing Contact Sheet JSON…"))
+                except Exception:
+                    card = None
+
+            err_msg: str | None = None
+            if card is None:
+                try:
+                    card = build_contact_card(src_path, run_whisper=True, on_progress=lambda m: self.root.after(0, lambda msg=m: self._on_clip_progress(msg)))
+                    if cs_json_path is not None:
+                        try:
+                            cs_json_path.parent.mkdir(parents=True, exist_ok=True)
+                            cs_json_path.write_text(json.dumps(card, indent=2, ensure_ascii=False), encoding="utf-8")
+                        except Exception:
+                            pass
+                except Exception as exc:
+                    err_msg = str(exc)
+
+            if 0 <= idx < len(self.project.sources):
+                src_obj = self.project.sources[idx]
+                if card is not None:
+                    src_obj.apply_contact_card(card)
+                else:
+                    src_obj.status = "error"
+                    src_obj.error_text = err_msg or "Unknown error"
+                if db_path is not None:
+                    try:
+                        upsert_source_media(db_path, src_obj, idx)
+                    except Exception:
+                        pass
+
+            self.root.after(0, lambda i=idx, p=pos: self._on_clip_analysis_finished(i, p))
+
+        self.root.after(0, self._on_analysis_all_complete)
+
+    def _on_clip_analysis_started(self, idx: int, file_path: str, pos: int) -> None:
+        self._analysis_current_path = file_path
+        self._analysis_step_msg = f"Analyzing clip {pos} of {self._analysis_total}…"
+        if 0 <= idx < len(self.project.sources):
+            self.project.sources[idx].status = "analyzing"
+            if idx in self._source_cards:
+                self._source_cards[idx].update_state(self.project.sources[idx], selected=(idx == self.selected_src_idx))
+        self._analysis_summary_var.set(f"[{pos}/{self._analysis_total}] {Path(file_path).name}")
+        self._sb_lock_msg.configure(text=f"Processing clip {pos} of {self._analysis_total}\n{Path(file_path).name}")
+        self.render_status_var.set(f"Analyzing {pos}/{self._analysis_total}…")
+        self._redraw_preview_canvas()
+
+    def _on_clip_progress(self, msg: str) -> None:
+        self._analysis_step_msg = msg
+        self._redraw_preview_canvas()
+
+    def _on_clip_analysis_finished(self, idx: int, pos: int) -> None:
+        self._analysis_done = pos
+        self._analysis_progress.set_progress(pos / max(1, self._analysis_total), M3["primary"])
+        if 0 <= idx < len(self.project.sources) and idx in self._source_cards:
+            self._source_cards[idx].update_state(self.project.sources[idx], selected=(idx == self.selected_src_idx))
+        self._update_project_header()
+
+    def _on_analysis_all_complete(self) -> None:
+        self._analysis_current_path = ""
+        self._analysis_step_msg = ""
+        self._analysis_progress.set_progress(1.0, M3["success"])
+        n_err = sum(1 for s in self.project.sources if s.status == "error")
+        self._analysis_summary_var.set(f"Done · {self._analysis_done} processed ({n_err} error(s))." if n_err else f"All {len(self.project.sources)} clip(s) analyzed & saved to DuckDB.")
+        self._global_status_var.set("Analysis complete")
+        self.render_status_var.set("Ready")
+        self._set_blocked(False)
+        self._update_project_header()
+
+    # ==================================================================
+    # Preview Canvas & Timeline
+    # ==================================================================
+    def _redraw_preview_canvas(self) -> None:
+        c = self.preview_canvas
+        c.delete("all")
+        cw, ch = max(10, c.winfo_width()), max(10, c.winfo_height())
+
+        if self._analyzing_sources:
+            im = self._thumb_images.get(self._analysis_current_path.lower())
+            if im is not None:
+                iw, ih = im.size
+                scale = min(cw / iw, ch / ih)
+                nw, nh = max(1, int(iw * scale)), max(1, int(ih * scale))
+                resized = im.resize((nw, nh), Image.Resampling.BILINEAR).convert("RGBA")
+                overlay = Image.new("RGBA", (nw, nh), (11, 13, 18, 165))
+                self._photo = ImageTk.PhotoImage(Image.alpha_composite(resized, overlay).convert("RGB"))
+                c.create_image(cw // 2, ch // 2, image=self._photo, anchor=tk.CENTER)
+            c.create_text(cw // 2, ch // 2 - 14, text="Analyzing…", fill=M3["on_surface"], font=("Segoe UI", 22, "bold"))
+            if self._analysis_current_path:
+                c.create_text(cw // 2, ch // 2 + 18, text=Path(self._analysis_current_path).name, fill=M3["primary"], font=FONTS["mono_sm"])
+            if self._analysis_step_msg:
+                c.create_text(cw // 2, ch // 2 + 40, text=self._analysis_step_msg, fill=M3["on_surface_muted"], font=FONTS["caption"], width=max(160, cw - 60), justify=tk.CENTER)
+            return
+
+        if self._current_image is None:
+            c.create_text(cw // 2, ch // 2, text="Select a source clip or EDL segment to preview", fill=M3["on_surface_dim"], font=FONTS["body"])
+            return
+
+        iw, ih = self._current_image.size
+        scale = min(cw / iw, ch / ih)
+        self._photo = ImageTk.PhotoImage(self._current_image.resize((max(1, int(iw * scale)), max(1, int(ih * scale))), Image.Resampling.BILINEAR))
+        c.create_image(cw // 2, ch // 2, image=self._photo, anchor=tk.CENTER)
+
     def _add_edl_dialog(self) -> None:
-        paths = filedialog.askopenfilenames(
-            title="Add EDL JSON Script(s)",
-            filetypes=[("JSON files", "*.json"), ("All files", "*.*")],
-        )
+        if self._analyzing_sources:
+            return
+        paths = filedialog.askopenfilenames(title="Add EDL JSON Script(s)", filetypes=[("JSON files", "*.json"), ("All files", "*.*")])
         if paths:
             self.add_edl_files(list(paths))
 
     def add_edl_files(self, paths: list[str]) -> None:
-        added_any = False
+        added = False
         first_new_idx = len(self.project.edls)
         for p in paths:
             try:
@@ -530,19 +915,24 @@ class OSVAgentEditApp:
                 if not doc.name:
                     doc.name = f"EDL{len(self.project.edls) + 1} · {doc.path.stem}"
                 self.project.add_edl(doc)
-                added_any = True
+                added = True
             except Exception as exc:
                 messagebox.showerror("Failed to load EDL", f"{p}\n\n{exc}")
-        if not added_any:
+        if not added:
             return
-        self._rebuild_tree()
-        self._update_project_status()
+        self._rebuild_storyboard_tree()
+        self._update_project_header()
         if first_new_idx < len(self.project.edls) and self.project.edls[first_new_idx].segments:
             self._select_section(first_new_idx, 0, jump_playhead=True)
         self._draw_timeline()
+        if self.project.path is not None:
+            try:
+                save_project(self.project, self.project.path)
+            except Exception:
+                pass
 
     def _remove_selected_edl(self) -> None:
-        if not (0 <= self.selected_edl_idx < len(self.project.edls)):
+        if self._analyzing_sources or not (0 <= self.selected_edl_idx < len(self.project.edls)):
             return
         doc = self.project.edls[self.selected_edl_idx]
         if not messagebox.askyesno("Remove EDL", f"Remove '{doc.name}' from the project?"):
@@ -551,44 +941,26 @@ class OSVAgentEditApp:
         self.selected_edl_idx = -1
         self.selected_sec_idx = -1
         self.playhead_sec = 0.0
-        self._rebuild_tree()
-        self._update_project_status()
-        if self.project.edls and self.project.edls[0].segments:
-            self._select_section(0, 0, jump_playhead=True)
-        else:
-            self._draw_timeline()
-            self.preview_canvas.delete("all")
+        self._rebuild_storyboard_tree()
+        self._update_project_header()
+        self._draw_timeline()
 
-    def _clear_cache(self) -> None:
-        self.renderer.clear_cache()
-        self.render_status_var.set("Cache cleared")
-
-    def _rebuild_tree(self) -> None:
+    def _rebuild_storyboard_tree(self) -> None:
         self.tree.delete(*self.tree.get_children())
         self._tree_item_map.clear()
         self._sec_to_iid.clear()
         for edl_idx, doc in enumerate(self.project.edls):
-            edl_iid = self.tree.insert(
-                "",
-                tk.END,
-                text=f"EDL{edl_idx + 1} · {doc.path.stem if doc.path else doc.name}",
-                values=(f"{doc.total_duration_sec:.1f}s ({len(doc.segments)})",),
-                open=True,
-                tags=("edl_node",),
-            )
+            edl_iid = self.tree.insert("", tk.END, text=f"EDL{edl_idx + 1} · {doc.path.stem if doc.path else doc.name}", values=(f"{doc.total_duration_sec:.1f}s",), open=True, tags=("edl_node",))
             self._tree_item_map[edl_iid] = (edl_idx, -1)
             for sec_idx, seg in enumerate(doc.segments):
-                sec_iid = self.tree.insert(
-                    edl_iid,
-                    tk.END,
-                    text=f"{sec_idx + 1}. {seg.label}",
-                    values=(f"{seg.duration_sec:.1f}s  y{seg.yaw:.0f}°" + (f" ◆{len(seg.keyframes)}" if seg.keyframes else ""),),
-                    tags=("sec_node",),
-                )
+                kf_badge = f" ◆{len(seg.keyframes)}" if seg.keyframes else ""
+                sec_iid = self.tree.insert(edl_iid, tk.END, text=f"{sec_idx + 1}. {seg.label}", values=(f"{seg.duration_sec:.1f}s y{seg.yaw:.0f}°{kf_badge}",), tags=("sec_node",))
                 self._tree_item_map[sec_iid] = (edl_idx, sec_idx)
                 self._sec_to_iid[(edl_idx, sec_idx)] = sec_iid
 
     def _on_tree_select(self, _event: tk.Event) -> None:
+        if self._analyzing_sources:
+            return
         sel = self.tree.selection()
         if not sel:
             return
@@ -600,8 +972,7 @@ class OSVAgentEditApp:
             self.selected_edl_idx = edl_idx
             if self.project.edls[edl_idx].segments:
                 self._select_section(edl_idx, 0, jump_playhead=True)
-            return
-        if (edl_idx, sec_idx) != (self.selected_edl_idx, self.selected_sec_idx):
+        elif (edl_idx, sec_idx) != (self.selected_edl_idx, self.selected_sec_idx):
             self._select_section(edl_idx, sec_idx, jump_playhead=True)
 
     def _current_segment(self) -> tuple[EDLDocument, EDLSegment] | None:
@@ -620,39 +991,34 @@ class OSVAgentEditApp:
         self.selected_edl_idx = edl_idx
         self.selected_sec_idx = sec_idx
         seg = doc.segments[sec_idx]
-
         iid = self._sec_to_iid.get((edl_idx, sec_idx))
         if iid:
             self.tree.selection_set(iid)
             self.tree.see(iid)
-
         self._updating_controls = True
         self.yaw_var.set(seg.yaw)
         self.pitch_var.set(seg.pitch)
         self.fov_var.set(seg.fov)
         self.stab_var.set(seg.stab)
         self._updating_controls = False
-
         self._refresh_kf_ui(doc, seg)
-
         if jump_playhead:
-            self.right_notebook.select(0)
+            self._center_tabs.select("preview", notify=False)
+            self.contact_sheet_view.pack_forget()
+            self._preview_pane.pack(fill=tk.BOTH, expand=True)
             self.playhead_sec = self.project.start_time_for(edl_idx, sec_idx)
             self._draw_timeline()
             self._schedule_render(immediate=True)
 
-    def _update_details(self, edl_idx: int, doc: EDLDocument, seg: EDLSegment) -> None:
-        lines = [
-            f"EDL: EDL{edl_idx + 1} · {doc.path.name if doc.path else doc.name}",
-            f"Clip: {seg.clip_id}",
-            f"Range: {seg.in_sec:.2f}s – {seg.out_sec:.2f}s ({seg.duration_sec:.2f}s, {seg.fps:.0f} fps)",
-            f"Audio: {seg.keep_audio} | Source: {Path(seg.source_path).name}",
-        ]
+    def _refresh_kf_ui(self, doc: EDLDocument, seg: EDLSegment) -> None:
+        self.kf_status_var.set(f"KF: {len(seg.keyframes)} ◆" if seg.keyframes else "KF: Static")
+        iid = self._sec_to_iid.get((self.selected_edl_idx, self.selected_sec_idx))
+        if iid:
+            kf_badge = f" ◆{len(seg.keyframes)}" if seg.keyframes else ""
+            self.tree.item(iid, values=(f"{seg.duration_sec:.1f}s y{seg.yaw:.0f}°{kf_badge}",))
+        lines = [f"Clip: {seg.clip_id}", f"Range: {seg.in_sec:.2f}s – {seg.out_sec:.2f}s ({seg.duration_sec:.2f}s)", f"Reframe: yaw {seg.yaw:.0f}° · pitch {seg.pitch:.0f}° · fov {seg.fov:.0f}°"]
         if seg.transcript_cue:
             lines.append(f"Cue: {seg.transcript_cue}")
-        if seg.keyframes:
-            kf_txt = ", ".join(f"{k.t_sec:.2f}s(y{k.yaw:.0f},p{k.pitch:.0f},f{k.fov:.0f})" for k in sorted(seg.keyframes, key=lambda x: x.t_sec))
-            lines.append(f"Keyframes ({len(seg.keyframes)}): {kf_txt}")
         if seg.note:
             lines.append(f"Note: {seg.note}")
         self.details_text.configure(state=tk.NORMAL)
@@ -667,31 +1033,18 @@ class OSVAgentEditApp:
         _gidx, _edl_idx, _sec_idx, src_sec, _doc, seg = hit
         return max(0.0, min(src_sec - seg.in_sec, seg.duration_sec))
 
-    def _refresh_kf_ui(self, doc: EDLDocument, seg: EDLSegment) -> None:
-        if seg.keyframes:
-            self.kf_status_var.set(f"KF: {len(seg.keyframes)} ◆")
-        else:
-            self.kf_status_var.set("KF: Static")
-        iid = self._sec_to_iid.get((self.selected_edl_idx, self.selected_sec_idx))
-        if iid:
-            kf_badge = f" ◆{len(seg.keyframes)}" if seg.keyframes else ""
-            self.tree.item(iid, values=(f"{seg.duration_sec:.1f}s  y{seg.yaw:.0f}°{kf_badge}",))
-        self._update_details(self.selected_edl_idx, doc, seg)
-
     def _add_or_update_keyframe(self) -> None:
         cur = self._current_segment()
-        if not cur:
+        if not cur or self._analyzing_sources:
             return
         doc, seg = cur
-        local_sec = self._current_local_sec()
-        seg.set_keyframe(local_sec, self.yaw_var.get(), self.pitch_var.get(), self.fov_var.get(), roll=seg.roll)
+        seg.set_keyframe(self._current_local_sec(), self.yaw_var.get(), self.pitch_var.get(), self.fov_var.get(), roll=seg.roll)
         self._refresh_kf_ui(doc, seg)
         self._draw_timeline()
-        self.render_status_var.set(f"Keyframe saved @ {local_sec:.2f}s")
 
     def _remove_keyframe(self) -> None:
         cur = self._current_segment()
-        if not cur:
+        if not cur or self._analyzing_sources:
             return
         doc, seg = cur
         local_sec = self._current_local_sec()
@@ -705,24 +1058,18 @@ class OSVAgentEditApp:
             self._refresh_kf_ui(doc, seg)
             self._draw_timeline()
             self._schedule_render(immediate=True)
-        else:
-            self.render_status_var.set("No keyframe near playhead")
 
     def _on_reframe_changed(self) -> None:
         cur = self._current_segment()
-        if not cur:
+        if not cur or self._analyzing_sources:
             return
         doc, seg = cur
-        yaw = float(self.yaw_var.get())
-        pitch = float(self.pitch_var.get())
-        fov = float(self.fov_var.get())
+        yaw, pitch, fov = float(self.yaw_var.get()), float(self.pitch_var.get()), float(self.fov_var.get())
         seg.stab = str(self.stab_var.get())
         if seg.keyframes:
             seg.set_keyframe(self._current_local_sec(), yaw, pitch, fov, roll=seg.roll)
         else:
-            seg.yaw = yaw
-            seg.pitch = pitch
-            seg.fov = fov
+            seg.yaw, seg.pitch, seg.fov = yaw, pitch, fov
         self._refresh_kf_ui(doc, seg)
         self._draw_timeline()
         self._schedule_render(immediate=False)
@@ -730,82 +1077,58 @@ class OSVAgentEditApp:
     def _draw_timeline(self) -> None:
         c = self.timeline_canvas
         c.delete("all")
-        w = max(1, c.winfo_width())
-        h = max(1, c.winfo_height())
-        pad_x = 16
-        edl_band_y = 10
-        ruler_y = 34
-        track_top = 42
-        track_bot = h - 14
-        usable_w = max(1, w - pad_x * 2)
+        w, h = max(1, c.winfo_width()), max(1, c.winfo_height())
+
+        if self._analyzing_sources:
+            c.create_text(w // 2, h // 2, text=f"Timeline locked while analyzing sources ({self._analysis_done} / {self._analysis_total})", fill=M3["on_surface_muted"], font=FONTS["body"])
+            return
 
         total = self.project.total_duration_sec
         if total <= 0:
-            c.create_text(w // 2, h // 2, text="Open a DuckDB project or click 'Add EDL…' to populate the timeline", fill=MUTED, font=("Segoe UI", 10))
+            c.create_text(w // 2, h // 2, text="Single-track timeline ready — click 'Add EDL…' after source analysis to populate.", fill=M3["on_surface_dim"], font=FONTS["caption"])
             return
 
-        # EDL group header bands
-        for start, end, edl_idx, doc in self.project.edl_ranges():
-            x0 = pad_x + (start / total) * usable_w
-            x1 = pad_x + (end / total) * usable_w
-            palette = EDL_PALETTES[edl_idx % len(EDL_PALETTES)]
-            c.create_rectangle(x0, edl_band_y, max(x0 + 2, x1 - 1), edl_band_y + 12, fill=palette[0], outline="")
-            if x1 - x0 > 46:
-                c.create_text(x0 + 4, edl_band_y + 6, text=f"EDL{edl_idx + 1}", anchor=tk.W, fill="#ffffff", font=("Segoe UI", 7, "bold"))
-            if edl_idx > 0:
-                c.create_line(x0, edl_band_y, x0, h - 4, fill="#4f5b75", width=1, dash=(3, 3))
-
-        # Ruler baseline & ticks
-        c.create_line(pad_x, ruler_y, w - pad_x, ruler_y, fill=BORDER)
+        pad_x, ruler_y, track_top, track_bot = 18, 26, 36, h - 18
+        usable_w = max(1, w - pad_x * 2)
+        c.create_line(pad_x, ruler_y, w - pad_x, ruler_y, fill=M3["outline_variant"])
         step = 1.0 if total <= 25 else (2.0 if total <= 60 else (5.0 if total <= 150 else 10.0))
         t = 0.0
         while t <= total + 0.001:
             x = pad_x + (t / total) * usable_w
-            c.create_line(x, ruler_y - 5, x, ruler_y, fill="#56627a")
-            c.create_text(x, ruler_y - 10, text=f"{t:.0f}s", fill=MUTED, font=("Consolas", 7))
+            c.create_line(x, ruler_y - 5, x, ruler_y, fill=M3["outline"])
+            c.create_text(x, ruler_y - 12, text=f"{t:.0f}s", fill=M3["on_surface_dim"], font=FONTS["mono_sm"])
             t += step
 
-        # Section blocks
+        c.create_rectangle(pad_x, track_top, w - pad_x, track_bot, fill=M3["surface_low"], outline=M3["outline_variant"])
         for start, end, edl_idx, sec_idx, _doc, seg in self.project.timeline_positions():
-            x0 = pad_x + (start / total) * usable_w
-            x1 = pad_x + (end / total) * usable_w
-            palette = EDL_PALETTES[edl_idx % len(EDL_PALETTES)]
-            color = palette[sec_idx % len(palette)]
+            x0, x1 = pad_x + (start / total) * usable_w, pad_x + (end / total) * usable_w
+            color = TIMELINE_PALETTES[edl_idx % len(TIMELINE_PALETTES)][sec_idx % 2]
             is_sel = (edl_idx == self.selected_edl_idx and sec_idx == self.selected_sec_idx)
-            outline = "#ffffff" if is_sel else "#12141a"
-            width = 2 if is_sel else 1
-            c.create_rectangle(x0 + 1, track_top, max(x0 + 3, x1 - 1), track_bot, fill=color, outline=outline, width=width)
-            if x1 - x0 > 58:
-                kf_badge = f" ◆{len(seg.keyframes)}" if seg.keyframes else ""
-                c.create_text(x0 + 6, track_top + 16, text=seg.label, anchor=tk.W, fill="#ffffff", font=("Segoe UI", 8, "bold"))
-                c.create_text(x0 + 6, track_top + 32, text=f"{seg.duration_sec:.1f}s | y{seg.yaw:.0f}°{kf_badge}", anchor=tk.W, fill="#dce6f5", font=("Consolas", 7))
+            c.create_rectangle(x0 + 1, track_top + 2, max(x0 + 3, x1 - 1), track_bot - 2, fill=color, outline=M3["primary"] if is_sel else M3["surface"], width=2 if is_sel else 1)
+            if x1 - x0 > 62:
+                c.create_text(x0 + 8, track_top + 18, text=seg.label, anchor=tk.W, fill=M3["on_surface"], font=FONTS["label"])
+                c.create_text(x0 + 8, track_top + 34, text=f"{seg.duration_sec:.1f}s · y{seg.yaw:.0f}°", anchor=tk.W, fill=M3["on_surface_muted"], font=FONTS["mono_sm"])
             if seg.keyframes and seg.duration_sec > 0:
                 ky = track_bot - 12
                 for kf in seg.keyframes:
-                    frac = max(0.0, min(1.0, kf.t_sec / seg.duration_sec))
-                    kx = x0 + frac * (x1 - x0)
-                    c.create_polygon(kx, ky - 5, kx + 5, ky, kx, ky + 5, kx - 5, ky, fill="#facc15", outline="#12141a", width=1)
+                    kx = x0 + max(0.0, min(1.0, kf.t_sec / seg.duration_sec)) * (x1 - x0)
+                    c.create_polygon(kx, ky - 5, kx + 5, ky, kx, ky + 5, kx - 5, ky, fill=M3["warning"], outline=M3["scrim"])
 
-        # Playhead
         px = pad_x + (max(0.0, min(self.playhead_sec, total)) / total) * usable_w
-        c.create_line(px, 4, px, h - 4, fill=PLAYHEAD, width=2)
-        c.create_polygon(px - 6, 4, px + 6, 4, px, 13, fill=PLAYHEAD, outline=PLAYHEAD)
+        c.create_line(px, 6, px, h - 6, fill=M3["playhead"], width=2)
+        c.create_polygon(px - 6, 4, px + 6, 4, px, 13, fill=M3["playhead"], outline=M3["playhead"])
 
     def _on_timeline_pointer(self, event: tk.Event) -> None:
-        total = self.project.total_duration_sec
-        if total <= 0:
+        if self._analyzing_sources or self.project.total_duration_sec <= 0:
             return
         w = max(1, self.timeline_canvas.winfo_width())
-        pad_x = 16
-        usable_w = max(1, w - pad_x * 2)
-        ratio = max(0.0, min(1.0, (event.x - pad_x) / usable_w))
-        self._set_playhead(ratio * total)
+        usable_w = max(1, w - 36)
+        self._set_playhead(max(0.0, min(1.0, (event.x - 18) / usable_w)) * self.project.total_duration_sec)
 
     def _set_playhead(self, sec: float) -> None:
-        total = self.project.total_duration_sec
-        if total <= 0:
+        if self._analyzing_sources or self.project.total_duration_sec <= 0:
             return
-        self.playhead_sec = max(0.0, min(sec, total))
+        self.playhead_sec = max(0.0, min(sec, self.project.total_duration_sec))
         hit = self.project.segment_at(self.playhead_sec)
         if hit:
             _gidx, edl_idx, sec_idx, src_sec, _doc, seg = hit
@@ -820,6 +1143,10 @@ class OSVAgentEditApp:
                 self._updating_controls = False
         self._draw_timeline()
         self._schedule_render(immediate=False)
+
+    def _on_key_step(self, delta: float) -> None:
+        if self._workspace_view.winfo_ismapped() and not self._analyzing_sources:
+            self._step_sec(delta)
 
     def _step_sec(self, delta: float) -> None:
         self._set_playhead(self.playhead_sec + delta)
@@ -844,305 +1171,49 @@ class OSVAgentEditApp:
 
     def _dispatch_render(self) -> None:
         self._scrub_after_id = None
+        if self._analyzing_sources:
+            return
         hit = self.project.segment_at(self.playhead_sec)
         if not hit:
             return
-        _gidx, edl_idx, _sec_idx, src_sec, _doc, seg = hit
+        _gidx, _edl_idx, _sec_idx, src_sec, _doc, seg = hit
         frame_idx = int(round(src_sec * seg.fps))
-        total = self.project.total_duration_sec
-        self.timecode_var.set(
-            f"{self._fmt_tc(self.playhead_sec)} / {self._fmt_tc(total)}  |  EDL{edl_idx + 1} · {src_sec:.2f}s (f{frame_idx})"
-        )
-
+        self.timecode_var.set(f"{self._fmt_tc(self.playhead_sec)} / {self._fmt_tc(self.project.total_duration_sec)}")
         self._req_id += 1
         local_sec = max(0.0, min(src_sec - seg.in_sec, seg.duration_sec))
         yaw, pitch, roll, fov = seg.sample_reframe(local_sec)
-        req = RenderRequest(
-            request_id=self._req_id,
-            source_path=seg.source_path,
-            frame_index=frame_idx,
-            yaw=yaw,
-            pitch=pitch,
-            roll=roll,
-            fov=fov,
-            stab=seg.stab,
-            size=self.size_var.get(),
-            use_proxy=self.use_proxy_var.get(),
-        )
+        req = RenderRequest(request_id=self._req_id, source_path=seg.source_path, frame_index=frame_idx, yaw=yaw, pitch=pitch, roll=roll, fov=fov, stab=seg.stab, size=self.size_var.get(), use_proxy=self.use_proxy_var.get())
         cached = self.renderer.submit(req)
         if cached is not None:
             self._apply_render_result(cached)
         else:
-            self.render_status_var.set(f"Rendering frame {frame_idx}…")
+            self.render_status_var.set(f"Rendering f{frame_idx}…")
 
     def _on_render_result_bg(self, res: RenderResult) -> None:
         self.root.after(0, lambda: self._apply_render_result(res))
 
     def _apply_render_result(self, res: RenderResult) -> None:
-        if res.request_id < self._req_id:
+        if res.request_id < self._req_id or self._analyzing_sources:
             return
         if res.error:
             self.render_status_var.set(f"Error ({res.elapsed_ms:.0f} ms)")
             self._current_image = None
             self.preview_canvas.delete("all")
-            w = max(1, self.preview_canvas.winfo_width())
-            h = max(1, self.preview_canvas.winfo_height())
-            self.preview_canvas.create_text(w // 2, h // 2, text=res.error, fill="#fca5a5", width=max(100, w - 40), font=("Consolas", 9))
+            w, h = max(1, self.preview_canvas.winfo_width()), max(1, self.preview_canvas.winfo_height())
+            self.preview_canvas.create_text(w // 2, h // 2, text=res.error, fill=M3["error"], width=max(120, w - 40), font=FONTS["mono_sm"])
             return
         if res.image is not None:
             self._current_image = res.image
-            tag = "CACHE" if res.cache_hit else "OSV"
-            self.render_status_var.set(f"{tag} · {res.elapsed_ms:.0f} ms · {res.backend}")
-            self._redraw_preview_image()
-
-    def _redraw_preview_image(self) -> None:
-        im = getattr(self, "_current_image", None)
-        if im is None:
-            return
-        cw = max(10, self.preview_canvas.winfo_width())
-        ch = max(10, self.preview_canvas.winfo_height())
-        iw, ih = im.size
-        scale = min(cw / iw, ch / ih)
-        nw = max(1, int(iw * scale))
-        nh = max(1, int(ih * scale))
-        resized = im.resize((nw, nh), Image.Resampling.BILINEAR)
-        self._photo = ImageTk.PhotoImage(resized)
-        self.preview_canvas.delete("all")
-        self.preview_canvas.create_image(cw // 2, ch // 2, image=self._photo, anchor=tk.CENTER)
+            self.render_status_var.set(f"{'CACHE' if res.cache_hit else 'OSV'} · {res.elapsed_ms:.0f} ms")
+            self._redraw_preview_canvas()
 
     @staticmethod
     def _fmt_tc(sec: float) -> str:
         m, s = divmod(max(0.0, sec), 60.0)
         return f"{int(m):02d}:{s:06.3f}"
 
-    # ------------------------------------------------------------------
-    # Sources Panel (file picker, drag/drop, Whisper contact card -> DuckDB)
-    # ------------------------------------------------------------------
-    def _add_source_files_dialog(self) -> None:
-        paths = filedialog.askopenfilenames(
-            title="Add Source Video File(s)",
-            filetypes=[
-                ("Video files", "*.osv *.OSV *.mp4 *.MP4 *.mov *.MOV *.mkv *.avi *.m4v *.lrf *.LRF"),
-                ("All files", "*.*"),
-            ],
-        )
-        if paths:
-            self.add_source_paths(list(paths))
-
-    def _add_source_folder_dialog(self) -> None:
-        folder = filedialog.askdirectory(title="Add Source Video Folder")
-        if folder:
-            self.add_source_paths([folder])
-
-    def _on_drop_files(self, event: tk.Event) -> None:
-        raw_data = getattr(event, "data", "") or ""
-        if not raw_data:
-            return
-        try:
-            items = list(self.root.tk.splitlist(raw_data))
-        except tk.TclError:
-            items = [raw_data]
-        self.add_source_paths(items)
-
-    def add_source_paths(self, raw_paths: list[str]) -> None:
-        candidates: list[Path] = []
-        for raw in raw_paths:
-            p = Path(str(raw).strip().strip('"'))
-            if p.is_dir():
-                for child in sorted(p.iterdir()):
-                    if child.is_file() and child.suffix.lower() in SUPPORTED_MEDIA_EXTS:
-                        candidates.append(child)
-            elif p.is_file() and p.suffix.lower() in SUPPORTED_MEDIA_EXTS:
-                candidates.append(p)
-
-        added = 0
-        for p in candidates:
-            _item, is_new = self.project.add_source(p)
-            if is_new:
-                added += 1
-
-        if added:
-            self._rebuild_sources_tree()
-            self._update_project_status()
-            self.left_notebook.select(0)
-            self.source_status_var.set(f"Added {added} file(s) · {len(self.project.sources)} total")
-            self._auto_save_project_quiet()
-        elif not candidates:
-            self.source_status_var.set("No supported video files (.OSV/.MP4/.MOV/.LRF) found")
-
-    def _remove_selected_source(self) -> None:
-        sel = self.src_tree.selection()
-        if not sel:
-            return
-        indices = sorted(
-            {self._src_iid_to_idx[iid] for iid in sel if iid in self._src_iid_to_idx},
-            reverse=True,
-        )
-        if not indices:
-            return
-        for idx in indices:
-            self.project.remove_source(idx)
-        self.selected_src_idx = -1
-        self._rebuild_sources_tree()
-        self._update_project_status()
-        self._set_src_details_text("")
-        self.contact_sheet_view.clear()
-        self._auto_save_project_quiet()
-
-    def _rebuild_sources_tree(self) -> None:
-        self.src_tree.delete(*self.src_tree.get_children())
-        self._src_iid_to_idx.clear()
-        total_speech = 0.0
-        total_silence = 0.0
-        for idx, src in enumerate(self.project.sources):
-            dur_txt = f"{src.duration_sec:.1f}s" if src.duration_sec is not None else "—"
-            sp_txt = f"{src.speech_duration_sec:.1f}s" if src.contact_card else "—"
-            si_txt = f"{src.silence_duration_sec:.1f}s" if src.contact_card else "—"
-            if src.contact_card:
-                total_speech += src.speech_duration_sec
-                total_silence += src.silence_duration_sec
-            tag = src.status if src.status in ("ready", "ready_warn", "error", "analyzing", "pending") else "pending"
-            iid = self.src_tree.insert(
-                "",
-                tk.END,
-                text=src.filename,
-                values=(dur_txt, sp_txt, si_txt, src.status),
-                tags=(tag,),
-            )
-            self._src_iid_to_idx[iid] = idx
-        self.source_status_var.set(
-            f"{len(self.project.sources)} clip(s) · speech {total_speech:.1f}s · silence {total_silence:.1f}s"
-        )
-
-    def _on_source_select(self, _event: tk.Event) -> None:
-        sel = self.src_tree.selection()
-        if not sel:
-            return
-        idx = self._src_iid_to_idx.get(sel[0], -1)
-        if 0 <= idx < len(self.project.sources):
-            self.selected_src_idx = idx
-            src = self.project.sources[idx]
-            self._show_source_details(src)
-            self.contact_sheet_view.show_source(src)
-            self.right_notebook.select(1)
-
-    def _set_src_details_text(self, content: str) -> None:
-        self.src_details_text.configure(state=tk.NORMAL)
-        self.src_details_text.delete("1.0", tk.END)
-        if content:
-            self.src_details_text.insert("1.0", content)
-        self.src_details_text.configure(state=tk.DISABLED)
-
-    def _show_source_details(self, src: SourceMediaItem) -> None:
-        lines = [
-            f"File: {src.filename}",
-            f"Path: {src.file_path}",
-        ]
-        if not src.contact_card:
-            lines.append("Status: pending — click 'Analyze (Whisper)' to extract contact card JSON.")
-            self._set_src_details_text("\n".join(lines))
-            return
-
-        card = src.contact_card
-        dur = card.get("duration_sec")
-        lines.append(
-            f"Format: {card.get('format', '?')} | Dur: {dur if dur is not None else '?'}s | "
-            f"Speech: {card.get('speech_duration_sec', 0.0):.2f}s | "
-            f"Silence: {card.get('silence_duration_sec', 0.0):.2f}s"
-        )
-        if card.get("whisper_model"):
-            lines.append(f"Model: {card.get('whisper_model')}")
-        if src.error_text:
-            lines.append(f"Note/Err: {src.error_text}")
-        events = card.get("events") or []
-        if events:
-            lines.append(f"--- Events ({len(events)}) ---")
-            for ev in events:
-                kind = str(ev.get("kind", "")).upper()
-                s = float(ev.get("start_sec", 0.0))
-                e = float(ev.get("end_sec", 0.0))
-                d = float(ev.get("duration_sec", 0.0))
-                if kind == "SPEECH":
-                    txt = str(ev.get("transcript_clean") or ev.get("transcript_raw") or "").strip()
-                    lines.append(f"[{s:06.2f}-{e:06.2f} {d:.1f}s] SPEECH  {txt}")
-                else:
-                    lines.append(f"[{s:06.2f}-{e:06.2f} {d:.1f}s] SILENCE")
-        self._set_src_details_text("\n".join(lines))
-
-    def _analyze_sources_clicked(self) -> None:
-        if self._analyzing_sources:
-            return
-        if not self.project.sources:
-            self.source_status_var.set("Add source files first")
-            return
-        sel = self.src_tree.selection()
-        if sel:
-            targets = sorted({self._src_iid_to_idx[iid] for iid in sel if iid in self._src_iid_to_idx})
-        else:
-            targets = [i for i, s in enumerate(self.project.sources) if s.status != "ready"]
-            if not targets:
-                targets = list(range(len(self.project.sources)))
-        if not targets:
-            return
-
-        self._analyzing_sources = True
-        self.analyze_btn.configure(state=tk.DISABLED)
-        work = [(i, self.project.sources[i].file_path) for i in targets if 0 <= i < len(self.project.sources)]
-        for i, _p in work:
-            self.project.sources[i].status = "analyzing"
-        self._rebuild_sources_tree()
-
-        thread = threading.Thread(target=self._analyze_worker, args=(work,), daemon=True)
-        thread.start()
-
-    def _analyze_worker(self, work: list[tuple[int, str]]) -> None:
-        for pos, (idx, file_path) in enumerate(work, start=1):
-            name = Path(file_path).name
-
-            def on_prog(msg: str, _pos: int = pos, _n: int = len(work)) -> None:
-                self.root.after(0, lambda m=msg, p=_pos, n=_n: self.source_status_var.set(f"[{p}/{n}] {m}"))
-
-            try:
-                card = build_contact_card(file_path, run_whisper=True, on_progress=on_prog)
-                self.root.after(0, lambda i=idx, c=card: self._on_source_analyzed(i, c, None))
-            except Exception as exc:
-                self.root.after(0, lambda i=idx, e=str(exc), fn=name: self._on_source_analyzed(i, None, f"{fn}: {e}"))
-        self.root.after(0, self._on_analyze_all_done)
-
-    def _on_source_analyzed(self, idx: int, card: dict | None, error: str | None) -> None:
-        if not (0 <= idx < len(self.project.sources)):
-            return
-        src = self.project.sources[idx]
-        if card is not None:
-            src.apply_contact_card(card)
-        else:
-            src.status = "error"
-            src.error_text = error or "Unknown error"
-        self._rebuild_sources_tree()
-        if self.selected_src_idx == idx:
-            self._show_source_details(src)
-            self.contact_sheet_view.show_source(src)
-
-    def _on_analyze_all_done(self) -> None:
-        self._analyzing_sources = False
-        self.analyze_btn.configure(state=tk.NORMAL)
-        self._rebuild_sources_tree()
-        self._update_project_status()
-        if self.project.path is not None:
-            self._auto_save_project_quiet()
-            self.render_status_var.set(f"Contact cards saved → {self.project.path.name}")
-        else:
-            self.render_status_var.set("Contact cards ready (Save Project to persist)")
-
-    def _auto_save_project_quiet(self) -> None:
-        if self.project.path is None:
-            return
-        try:
-            save_project(self.project, self.project.path)
-        except Exception as exc:
-            self.source_status_var.set(f"Auto-save failed: {exc}")
-
     def _on_close(self) -> None:
+        self._analysis_stop = True
         self.contact_sheet_view.shutdown()
         self.renderer.shutdown()
         self.root.destroy()

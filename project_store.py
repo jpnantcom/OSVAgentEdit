@@ -53,6 +53,7 @@ class SourceMediaItem:
 class ProjectDocument:
     name: str = "Untitled Project"
     path: Path | None = None
+    working_folder: str = ""
     edls: list[EDLDocument] = field(default_factory=list)
     sources: list[SourceMediaItem] = field(default_factory=list)
 
@@ -219,6 +220,7 @@ def save_project(project: ProjectDocument, db_path: str | Path) -> Path:
             meta_rows = [
                 ("name", project.name or target.stem),
                 ("schema_version", SCHEMA_VERSION),
+                ("working_folder", project.working_folder or ""),
                 ("updated_at", datetime.now(timezone.utc).isoformat()),
             ]
             con.executemany("INSERT INTO project_meta (key, value) VALUES (?, ?)", meta_rows)
@@ -459,6 +461,82 @@ def load_project(db_path: str | Path) -> ProjectDocument:
     return ProjectDocument(
         name=meta.get("name") or target.stem,
         path=target,
+        working_folder=meta.get("working_folder") or "",
         edls=edls,
         sources=sources,
     )
+
+
+def upsert_source_media(db_path: str | Path, src: SourceMediaItem, order_index: int) -> None:
+    """Immediately persist a single SourceMediaItem into DuckDB."""
+    target = Path(db_path).resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not src.source_uid:
+        src.source_uid = f"src_{uuid.uuid4().hex[:10]}"
+    now = datetime.now(timezone.utc).isoformat()
+    con = duckdb.connect(str(target))
+    try:
+        _ensure_schema(con)
+        con.execute(
+            """
+            INSERT OR REPLACE INTO source_media (
+                source_uid, order_index, file_path, clip_id, media_format,
+                duration_sec, speech_duration_sec, silence_duration_sec,
+                has_audio, status, error_text, contact_card_json, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                src.source_uid,
+                int(order_index),
+                src.file_path,
+                src.clip_id or Path(src.file_path).stem,
+                src.media_format,
+                float(src.duration_sec) if src.duration_sec is not None else None,
+                float(src.speech_duration_sec),
+                float(src.silence_duration_sec),
+                bool(src.has_audio),
+                src.status or "pending",
+                src.error_text or "",
+                json.dumps(src.contact_card or {}, ensure_ascii=False),
+                src.updated_at or now,
+            ),
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO project_meta (key, value) VALUES ('updated_at', ?)",
+            (now,),
+        )
+    finally:
+        con.close()
+
+
+def read_project_summary(db_path: str | Path) -> dict[str, Any] | None:
+    """Read lightweight metadata for the Start Page without loading full JSON payloads."""
+    target = Path(db_path)
+    if not target.is_file():
+        return None
+    try:
+        con = duckdb.connect(str(target.resolve()), read_only=True)
+        try:
+            meta = dict(con.execute("SELECT key, value FROM project_meta").fetchall())
+            tables = {row[0] for row in con.execute("SHOW TABLES").fetchall()}
+            n_src = con.execute("SELECT COUNT(*) FROM source_media").fetchone()[0] if "source_media" in tables else 0
+            n_ready = (
+                con.execute("SELECT COUNT(*) FROM source_media WHERE status IN ('ready', 'ready_warn')").fetchone()[0]
+                if "source_media" in tables
+                else 0
+            )
+            n_edl = con.execute("SELECT COUNT(*) FROM edls").fetchone()[0] if "edls" in tables else 0
+            return {
+                "name": meta.get("name") or target.stem,
+                "path": str(target.resolve()),
+                "working_folder": meta.get("working_folder") or "",
+                "sources_count": int(n_src),
+                "ready_count": int(n_ready),
+                "edls_count": int(n_edl),
+                "updated_at": meta.get("updated_at") or "",
+            }
+        finally:
+            con.close()
+    except Exception:
+        return None
