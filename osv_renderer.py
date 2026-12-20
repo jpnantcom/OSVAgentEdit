@@ -13,7 +13,7 @@ from typing import Callable
 
 from PIL import Image
 
-from osvpy import OsvClip, find_osvpy_dll
+from osvpy import OsvClip, OsvVideoClip, find_osvpy_dll
 
 
 CONFIG_PATH = Path.home() / ".osv_agent_edit.json"
@@ -111,6 +111,8 @@ class OpenOSVRenderer:
         self._pending: RenderRequest | None = None
         self._clip: OsvClip | None = None
         self._clip_key: tuple[str, str, str, str] | None = None
+        self._video_clip: OsvVideoClip | None = None
+        self._video_clip_key: str | None = None
         self._stop = False
         self._worker = threading.Thread(target=self._run_loop, daemon=True)
         self._worker.start()
@@ -154,6 +156,13 @@ class OpenOSVRenderer:
                 pass
             self._clip = None
             self._clip_key = None
+        if self._video_clip is not None:
+            try:
+                self._video_clip.close()
+            except Exception:
+                pass
+            self._video_clip = None
+            self._video_clip_key = None
 
     def _remember(self, key: str, img: Image.Image) -> None:
         self._cache[key] = img
@@ -184,6 +193,16 @@ class OpenOSVRenderer:
         )
         self._clip = clip
         self._clip_key = clip_key
+        return clip
+
+    def _get_or_open_video_clip(self, media_input: str) -> OsvVideoClip:
+        if self._video_clip is not None and self._video_clip_key == media_input:
+            return self._video_clip
+        self._close_clip_locked()
+        dll = Path(self.dll_path) if self.dll_path else None
+        clip = OsvVideoClip(media_input, dll_path=dll)
+        self._video_clip = clip
+        self._video_clip_key = media_input
         return clip
 
     def _run_loop(self) -> None:
@@ -221,18 +240,23 @@ class OpenOSVRenderer:
             w, h = _parse_size(req.size)
             t0 = time.perf_counter()
             try:
-                clip = self._get_or_open_clip(media_input, req)
-                img = clip.render_image(
-                    max(0, req.frame_index),
-                    w,
-                    h,
-                    yaw=req.yaw,
-                    pitch=req.pitch,
-                    roll=req.roll,
-                    fov=req.fov,
-                )
+                if Path(media_input).suffix.lower() == ".osv":
+                    clip = self._get_or_open_clip(media_input, req)
+                    img = clip.render_image(
+                        max(0, req.frame_index),
+                        w,
+                        h,
+                        yaw=req.yaw,
+                        pitch=req.pitch,
+                        roll=req.roll,
+                        fov=req.fov,
+                    )
+                    backend = clip.info.backend
+                else:
+                    video_clip = self._get_or_open_video_clip(media_input)
+                    img = video_clip.read_image(max(0, req.frame_index), w, h)
+                    backend = video_clip.info.hw_accel
                 elapsed = (time.perf_counter() - t0) * 1000.0
-                backend = clip.info.backend
                 with self._lock:
                     self._remember(key, img)
                     superseded = self._pending is not None

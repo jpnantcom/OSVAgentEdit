@@ -47,7 +47,8 @@ The default model is `gemini-3.5-flash-lite` unless `GEMINI_MODEL` or `--model` 
 `OSVAgentEditApp` converts global playhead position into an `EDLSegment`, source second, frame index (`round(source_sec * fps)`), and sampled `(yaw, pitch, roll, fov)`.
 
 - `OpenOSVRenderer.submit()` returns a cached image immediately or replaces its pending request. The worker therefore favors the latest scrubbing request over stale queued frames.
-- The worker reuses an `OsvClip` while source/options match, optionally opens a same-stem `.LRF` proxy, and renders via `osvpy.dll`.
+- `.OSV` inputs use `OsvClip` for calibrated reframe rendering. Flat video and `.LRF` proxy inputs use `OsvVideoClip` for direct frame decoding; do not send these inputs through the calibration-dependent panorama renderer.
+- The worker reuses its active native clip while input/options match and reports the native backend with each render result.
 - Results include request ID, timing, cache/backend metadata, and errors; stale results are ignored by the app.
 - `osvpy.py` exposes `OsvClip` for 360 rendering and `OsvVideoClip` for flat frame decoding through the native library.
-- The interactive `OpenOSVRenderer` request path opens `OsvClip`; `OsvVideoClip` is used for flat thumbnail/contact-sheet decoding, not by the current interactive reframe renderer.
+- The interactive renderer uses the same native decoders as Contact Sheet frame extraction, with yaw/pitch/FOV reframing applied only to `.OSV` inputs.

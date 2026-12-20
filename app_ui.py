@@ -388,7 +388,7 @@ class OSVAgentEditApp:
         self.fov_var = tk.DoubleVar(value=115.0)
         self.stab_var = tk.StringVar(value="horizon")
         self.size_var = tk.StringVar(value="640x360")
-        self.use_proxy_var = tk.BooleanVar(value=True)
+        self.use_proxy_var = tk.BooleanVar(value=False)
 
         self._add_slider(ctrl, "Yaw", self.yaw_var, -180, 180, 0)
         self._add_slider(ctrl, "Pitch", self.pitch_var, -90, 90, 1)
