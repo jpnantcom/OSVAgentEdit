@@ -14,6 +14,7 @@ except ImportError:
     DND_FILES = None  # type: ignore[assignment]
 
 from contact_card import build_contact_card
+from contact_sheet_view import ContactSheetView
 from edl_model import EDLDocument, EDLSegment, load_edl
 from osv_renderer import OpenOSVRenderer, RenderRequest, RenderResult
 from project_store import ProjectDocument, SourceMediaItem, load_project, save_project
@@ -321,9 +322,21 @@ class OSVAgentEditApp:
         )
         self.details_text.pack(fill=tk.X)
 
-        # RIGHT PANEL — Preview + Reframe controls
-        right_frame = ttk.Frame(top_hpane, padding=10)
-        top_hpane.add(right_frame, minsize=480)
+        # RIGHT PANEL — Tabbed Preview & Native Contact Sheet
+        right_host = ttk.Frame(top_hpane, padding=6)
+        top_hpane.add(right_host, minsize=500)
+
+        self.right_notebook = ttk.Notebook(right_host, style="Dark.TNotebook")
+        self.right_notebook.pack(fill=tk.BOTH, expand=True)
+
+        right_frame = ttk.Frame(self.right_notebook, padding=8)
+        self.right_notebook.add(right_frame, text="Preview")
+
+        self.contact_sheet_view = ContactSheetView(
+            self.right_notebook,
+            get_dll_path=lambda: self.renderer.dll_path,
+        )
+        self.right_notebook.add(self.contact_sheet_view, text="Contact Sheet")
 
         hdr_row = ttk.Frame(right_frame)
         hdr_row.pack(fill=tk.X, pady=(0, 6))
@@ -623,6 +636,7 @@ class OSVAgentEditApp:
         self._refresh_kf_ui(doc, seg)
 
         if jump_playhead:
+            self.right_notebook.select(0)
             self.playhead_sec = self.project.start_time_for(edl_idx, sec_idx)
             self._draw_timeline()
             self._schedule_render(immediate=True)
@@ -972,6 +986,7 @@ class OSVAgentEditApp:
         self._rebuild_sources_tree()
         self._update_project_status()
         self._set_src_details_text("")
+        self.contact_sheet_view.clear()
         self._auto_save_project_quiet()
 
     def _rebuild_sources_tree(self) -> None:
@@ -1006,7 +1021,10 @@ class OSVAgentEditApp:
         idx = self._src_iid_to_idx.get(sel[0], -1)
         if 0 <= idx < len(self.project.sources):
             self.selected_src_idx = idx
-            self._show_source_details(self.project.sources[idx])
+            src = self.project.sources[idx]
+            self._show_source_details(src)
+            self.contact_sheet_view.show_source(src)
+            self.right_notebook.select(1)
 
     def _set_src_details_text(self, content: str) -> None:
         self.src_details_text.configure(state=tk.NORMAL)
@@ -1103,6 +1121,7 @@ class OSVAgentEditApp:
         self._rebuild_sources_tree()
         if self.selected_src_idx == idx:
             self._show_source_details(src)
+            self.contact_sheet_view.show_source(src)
 
     def _on_analyze_all_done(self) -> None:
         self._analyzing_sources = False
@@ -1124,5 +1143,6 @@ class OSVAgentEditApp:
             self.source_status_var.set(f"Auto-save failed: {exc}")
 
     def _on_close(self) -> None:
+        self.contact_sheet_view.shutdown()
         self.renderer.shutdown()
         self.root.destroy()
