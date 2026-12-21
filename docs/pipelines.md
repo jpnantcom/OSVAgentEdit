@@ -24,23 +24,15 @@ Whisper dependencies are optional and not in the mandatory `requirements.txt` se
 
 ## Contact Sheet to Timeline EDL
 
-The Storyboard **Add To Timeline** action calls `edl_model.contact_sheet_to_edl()` directly:
-
-- One ordered EDL segment per Contact Sheet event, with `in_sec = start_sec`, `out_sec = end_sec`, and source path/clip ID copied from source metadata.
-- Speech labels use clean transcript, falling back to raw transcript or `Dialog`; silence labels are `Silence`.
-- The original event dictionary is retained in `segment.raw`; the Contact Sheet card is retained in `doc.raw`.
-- Default reframe values exist in the model, but this conversion creates no keyframes and makes no LLM/API requests.
-- The app selects the newly added EDL, updates both timeline tracks, and saves the project when its DuckDB path exists.
-
-## Optional Gemini EDL CLI (`llm_edl.py`)
-
-This is separate from normal UI Contact Sheet insertion. It accepts source media and Contact Sheet JSON as positional arguments and can write generated composite-page artifacts plus EDL JSON.
+The Storyboard **Add To Timeline** action calls `llm_edl.generate_edl_2pass()` on a daemon worker, passing the selected source path and Contact Sheet JSON. Pass 1's segment cap is the number of Contact Sheet events minus silence events (a CLI `--max-segments` value can impose a lower cap). Once Pass 1 validates, its draft EDL is inserted into the main timeline immediately; subsequent pass callbacks update that same EDL. The worker writes intermediate composite pages to a temporary directory and streams UI updates to Tk with `root.after(...)`.
 
 1. **Pass 1:** Gemini selects/combines story events into a bounded set of narrative segments.
-2. **Pass 2:** For 360° clips, Gemini chooses framing and keyframes from four-yaw samples. Flat clips skip this pass.
-3. **Pass 3:** Optional bounded review loop renders actual reframed previews for 360° segments, then asks Gemini to accept or adjust them.
+2. **Pass 2:** For 360° clips, Gemini chooses framing and keyframes from four-yaw samples. Flat clips explicitly report that this pass is skipped.
+3. **Pass 3:** A bounded review loop renders actual reframed previews for 360° segments, then asks Gemini to accept or adjust them. Flat clips explicitly report that this pass is skipped because there are no 360° reframe keyframes to refine.
 
-The default model is `gemini-3.5-flash-lite` unless `GEMINI_MODEL` or `--model` overrides it. The CLI key loader accepts `GEMINI_KEY`/`GEMINI_API_KEY` from the environment or the configured `--env` file; never log or print credentials. `--refine-existing` runs Pass 3 on an existing EDL and skips Passes 1 and 2.
+The UI updates a Storyboard status label and the app status bar for each pass, disables **Add To Timeline**, and locks timeline interaction while keeping the draft visible. During Pass 3, each rendered sample moves the playhead and displays the exact generated frame/reframe values; the model's issue description is overlaid on Preview. On success the app saves the final EDL when the project has a path; failures remain inline and re-enable Retry. The CLI uses the same pipeline, accepts source media and Contact Sheet JSON as positional arguments, and can write composite pages plus EDL JSON.
+
+Prompt wording is loaded from the repository-root `EDL_Prompt.md` at each model pass; `$name` placeholders are substituted with clip/pass context. The default model is `gemini-3.5-flash-lite` unless `GEMINI_MODEL` or `--model` overrides it. The key loader accepts `GEMINI_KEY`/`GEMINI_API_KEY` from the environment or the configured `--env` file; never log or print credentials. `--refine-existing` runs Pass 3 on an existing EDL and skips Passes 1 and 2.
 
 ## Interactive Preview Rendering
 

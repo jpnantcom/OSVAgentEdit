@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import base64
+from copy import deepcopy
 from dataclasses import dataclass
 from io import BytesIO
 import json
 import os
 from pathlib import Path
+from string import Template
 from typing import Any, Callable
 import urllib.error
 import urllib.request
@@ -20,6 +22,23 @@ from osvpy import OsvClip, OsvVideoClip
 
 DEFAULT_GEMINI_MODEL = os.environ.get("GEMINI_MODEL") or "gemini-3.5-flash-lite"
 DEFAULT_ENV_PATH = Path(r"D:\Personal\.env")
+PROMPT_CONFIG_PATH = Path(__file__).resolve().with_name("EDL_Prompt.md")
+
+
+def _load_prompt_template(pass_name: str) -> Template:
+    sections: dict[str, list[str]] = {}
+    current_section: str | None = None
+    for line in PROMPT_CONFIG_PATH.read_text(encoding="utf-8").splitlines():
+        if line.startswith("## "):
+            current_section = line[3:].strip()
+            sections[current_section] = []
+        elif current_section is not None:
+            sections[current_section].append(line)
+
+    content = "\n".join(sections.get(pass_name, [])).strip()
+    if not content:
+        raise ValueError(f"Prompt section '{pass_name}' is missing or empty in {PROMPT_CONFIG_PATH}.")
+    return Template(content)
 
 
 @dataclass
@@ -28,6 +47,20 @@ class PageArtifact:
     path: Path
     labels: list[str]
     size_bytes: int
+
+
+@dataclass(frozen=True)
+class PreviewSample:
+    source_path: str
+    segment_id: str
+    source_sec: float
+    frame_index: int
+    yaw: float
+    pitch: float
+    roll: float
+    fov: float
+    stab: str
+    image: Image.Image
 
 
 def load_gemini_key(env_path: str | Path | None = None) -> str:
@@ -441,15 +474,10 @@ def run_pass1_segments(
     if on_progress:
         on_progress(f"Pass 1: selecting up to {max_segments} segments from {len(pages)} page(s)…")
     compact = compact_contact_card_json(contact_card)
-    prompt = (
-        "You are a 360-degree travel vlog video editor. Below is the compact contact-sheet JSON "
-        "for one clip, accompanied by labeled composite JPEG pages showing 4 yaw angles "
-        "(0°, 90°, 180°, 270°) at the midpoint of each event.\n\n"
-        f"Pick the strongest {max_segments} or fewer coherent EDL segments covering the best story beats "
-        "(trimming dead silence/filler where appropriate). Use exact timestamps within "
-        f"[0, {compact.get('duration_sec')}]. Set keep_audio to 'original' or 'mute'.\n\n"
-        "Contact-sheet JSON:\n"
-        + json.dumps(compact, ensure_ascii=False)
+    prompt = _load_prompt_template("Pass 1").substitute(
+        max_segments=max_segments,
+        duration_sec=compact.get("duration_sec"),
+        contact_sheet_json=json.dumps(compact, ensure_ascii=False),
     )
     return _call_gemini_json(api_key, model, prompt, [p.path for p in pages], PASS1_SCHEMA)
 
@@ -468,16 +496,13 @@ def run_pass2_reframe(
     dur = max(0.0, out_sec - in_sec)
     if on_progress:
         on_progress(f"Pass 2: reframing {seg_id} ({dur:.2f}s)…")
-    prompt = (
-        f"You are reframing a 360-degree video segment '{seg_id}' ({dur:.2f}s long, "
-        f"abs {in_sec:.2f}–{out_sec:.2f}s). Beat: {seg_spec.get('beat')}. "
-        f"Subject focus: {seg_spec.get('subject_note')}.\n\n"
-        "The attached JPEG page shows horizontal 4-yaw panoramic strips (yaw 0°, 90°, 180°, 270°) "
-        "with subtle ±30° sub-ticks (25%, 50%, 75%) inside each tile so you can interpolate yaw "
-        "precisely between the 90° cardinal views.\n\n"
-        "Choose a smooth, watchable camera framing: set yaw in [-180, 180], pitch in [-90, 90], "
-        "fov in [70, 125], stab='horizon', and 2 to 3 keyframes using t_sec RELATIVE to segment "
-        f"in_sec (0.0 to {dur:.2f}). Avoid whip-pans (> 90 deg/sec)."
+    prompt = _load_prompt_template("Pass 2").substitute(
+        segment_id=seg_id,
+        duration_text=f"{dur:.2f}s",
+        in_time=f"{in_sec:.2f}",
+        out_time=f"{out_sec:.2f}s",
+        beat=seg_spec.get("beat"),
+        subject_note=seg_spec.get("subject_note"),
     )
     return _call_gemini_json(api_key, model, prompt, [page.path], PASS2_SCHEMA)
 
@@ -538,6 +563,7 @@ def build_preview_reframe_page(
     ref_tile_w: int = 240,
     ref_tile_h: int = 135,
     quality: int = 82,
+    on_preview_frame: Callable[[PreviewSample], None] | None = None,
 ) -> PageArtifact:
     """Render actual reframed perspective crops for a segment plus a 360° reference strip."""
     src = Path(source_path)
@@ -586,6 +612,8 @@ def build_preview_reframe_page(
         y, p, r, f = seg.sample_reframe(t_rel)
         fidx = max(0, int(round(t_abs * fps)))
         tile = clip.render_image(fidx, tile_w, tile_h, yaw=y, pitch=p, roll=r, fov=f).convert("RGB")
+        if on_preview_frame:
+            on_preview_frame(PreviewSample(str(src), seg.id, t_abs, fidx, y, p, r, f, seg.stab, tile))
 
         col = idx % cols
         row = idx // cols
@@ -629,22 +657,15 @@ def run_pass3_refine(
     if on_progress:
         on_progress(f"Pass 3 (iter {iter_idx}): reviewing {seg.id} preview_reframe…")
     cur_kfs = [k.to_dict() for k in seg.keyframes]
-    prompt = (
-        f"You are reviewing the actual reframed perspective crops for 360-degree segment '{seg.id}' "
-        f"({seg_dur:.2f}s long, abs {seg.in_sec:.2f}–{seg.out_sec:.2f}s).\n"
-        f"Beat: {seg.beat}\n"
-        f"Transcript cue: {seg.transcript_cue}\n"
-        f"Current note: {seg.note}\n"
-        f"Current keyframes (t_sec relative to 0.0–{seg_dur:.2f}): {json.dumps(cur_kfs)}\n\n"
-        "The top grid shows the CURRENT reframed perspective output rendered from the 360° video "
-        "at those timestamps (with yellow center crosshair and yaw/pitch/fov HUD). "
-        "The bottom strip shows the 360° reference views (0°, 90°, 180°, 270° with ±30° ticks) at the midpoint.\n\n"
-        "Audit the framing carefully:\n"
-        "1. Subject presence & centering: Is the speaker, statue, airplane, or main subject actually inside the top crops and near the yellow crosshair? If not, locate it in the bottom 360° strip and aim yaw there.\n"
-        "2. Tightness & headroom first: If heads, faces, or subjects feel clipped or vertically tight (especially below fov 95°), WIDEN fov first (e.g., 85° → 95°–110°) before changing pitch.\n"
-        "3. Horizon & pitch: Only change pitch (-90 to 90; +pitch tilts UP, -pitch tilts DOWN) when the subject is still clearly shifted up/down in frame after widening fov. Check `Current note` for prior `P3[iter]` changes and do NOT oscillate pitch back to a value that was already tried and rejected.\n"
-        f"4. Smooth pacing: Use 2 to 4 keyframes across 0.0 to {seg_dur:.2f}s. Avoid whip-pans (> 90 deg/sec).\n\n"
-        "Return status='ok' if the current framing is already strong, or status='needs_adjust' with updated keyframes and a brief issue description explaining what you changed."
+    prompt = _load_prompt_template("Pass 3").substitute(
+        segment_id=seg.id,
+        duration_text=f"{seg_dur:.2f}s",
+        in_time=f"{seg.in_sec:.2f}",
+        out_time=f"{seg.out_sec:.2f}s",
+        beat=seg.beat,
+        transcript_cue=seg.transcript_cue,
+        note=seg.note,
+        keyframes_json=json.dumps(cur_kfs),
     )
     return _call_gemini_json(api_key, model, prompt, [preview_page.path], PASS3_SCHEMA)
 
@@ -659,16 +680,27 @@ def refine_edl_pass3(
     max_iters: int = 1,
     num_samples: int = 4,
     on_progress: Callable[[str], None] | None = None,
+    on_preview_frame: Callable[[PreviewSample], None] | None = None,
+    on_result: Callable[[str, str, str], None] | None = None,
+    on_edl_update: Callable[[EDLDocument], None] | None = None,
 ) -> list[dict[str, Any]]:
     """Run bounded Pass 3 preview_reframe refinement loop on 360° segments."""
     if max_iters <= 0:
+        if on_progress:
+            on_progress("Pass 3: skipped (refinement is disabled).")
         return []
     src = Path(source_path)
     if not src.is_file():
+        if on_progress:
+            on_progress("Pass 3: skipped (source file is unavailable).")
         return []
 
     pass3_dir = Path(work_dir) / "pass3"
     active_segs = [s for s in edl.segments if s.is_360 and (s.out_sec > s.in_sec)]
+    if not active_segs:
+        if on_progress:
+            on_progress("Pass 3: skipped (no 360° segments to refine).")
+        return []
     trace: list[dict[str, Any]] = []
     clip_holder: dict[str, Any] = {}
     try:
@@ -678,14 +710,24 @@ def refine_edl_pass3(
             next_active: list[EDLSegment] = []
             for seg in active_segs:
                 seg_dur = max(0.0, float(seg.out_sec) - float(seg.in_sec))
+                if on_progress:
+                    on_progress(f"Pass 3: rendering preview for {seg.id}…")
                 page = build_preview_reframe_page(
-                    src, seg, clip_holder, pass3_dir, f"iter{iter_idx:02d}", num_samples=num_samples
+                    src,
+                    seg,
+                    clip_holder,
+                    pass3_dir,
+                    f"iter{iter_idx:02d}",
+                    num_samples=num_samples,
+                    on_preview_frame=on_preview_frame,
                 )
                 before_kfs = [k.to_dict() for k in seg.keyframes]
                 res = run_pass3_refine(api_key, model, seg, page, iter_idx=iter_idx, on_progress=on_progress)
                 status = str(res.get("status") or "ok").strip().lower()
                 issue = str(res.get("issue") or "").strip()
                 raw_kfs = res.get("keyframes") or []
+                if on_result:
+                    on_result(seg.id, status, issue)
 
                 entry: dict[str, Any] = {
                     "segment_id": seg.id,
@@ -714,11 +756,19 @@ def refine_edl_pass3(
                         entry["warnings"] = warnings
                         if iter_idx == max_iters:
                             final_page = build_preview_reframe_page(
-                                src, seg, clip_holder, pass3_dir, "final", num_samples=num_samples
+                                src,
+                                seg,
+                                clip_holder,
+                                pass3_dir,
+                                "final",
+                                num_samples=num_samples,
+                                on_preview_frame=on_preview_frame,
                             )
                             entry["final_preview_path"] = str(final_page.path)
                         next_active.append(seg)
                 trace.append(entry)
+                if on_edl_update:
+                    on_edl_update(deepcopy(edl))
             active_segs = next_active
     finally:
         clip = clip_holder.get("clip")
@@ -817,13 +867,17 @@ def generate_edl_2pass(
     *,
     api_key: str | None = None,
     model: str = DEFAULT_GEMINI_MODEL,
-    max_segments: int = 5,
+    max_segments: int | None = None,
     pass1_rows_per_page: int = 5,
     pass2_samples_per_segment: int = 3,
     refine_iters: int = 0,
     refine_model: str | None = None,
     refine_samples: int = 4,
     on_progress: Callable[[str], None] | None = None,
+    on_pass1_complete: Callable[[EDLDocument], None] | None = None,
+    on_edl_update: Callable[[EDLDocument], None] | None = None,
+    on_preview_frame: Callable[[PreviewSample], None] | None = None,
+    on_pass3_result: Callable[[str, str, str], None] | None = None,
 ) -> tuple[EDLDocument, dict[str, Any]]:
     """Run Pass 1 (story/cuts) + Pass 2 (per-segment keyframe reframe) + optional Pass 3 refinement loop."""
     key = api_key or load_gemini_key()
@@ -832,14 +886,43 @@ def generate_edl_2pass(
     clip_id = str(contact_card.get("clip_id") or src.stem)
     is_360 = str(contact_card.get("format") or "").upper() == "360" or src.suffix.lower() == ".osv"
 
+    if on_progress:
+        on_progress("Pass 1: preparing Contact Sheet pages…")
     p1_pages = build_pass1_pages(src, contact_card, work / "pass1", rows_per_page=pass1_rows_per_page)
-    p1_res = run_pass1_segments(key, model, contact_card, p1_pages, max_segments=max_segments, on_progress=on_progress)
+    events = contact_card.get("events") or []
+    speech_event_count = max(
+        0,
+        len(events) - sum(
+            1
+            for event in events
+            if isinstance(event, dict) and str(event.get("kind") or "speech").lower() == "silence"
+        ),
+    )
+    effective_max_segments = speech_event_count
+    if max_segments is not None:
+        effective_max_segments = min(speech_event_count, max(0, int(max_segments)))
+    p1_res = run_pass1_segments(
+        key,
+        model,
+        contact_card,
+        p1_pages,
+        max_segments=effective_max_segments,
+        on_progress=on_progress,
+    )
+    pass1_edl = validate_and_to_edl(src, contact_card, p1_res, {})
+    if on_pass1_complete:
+        on_pass1_complete(deepcopy(pass1_edl))
 
     p2_pages: list[PageArtifact] = []
     p2_results: dict[str, dict[str, Any]] = {}
     if is_360:
-        for seg_spec in p1_res.get("segments") or []:
+        pass1_segments = p1_res.get("segments") or []
+        if not pass1_segments and on_progress:
+            on_progress("Pass 2: skipped (Pass 1 selected no segments).")
+        for seg_spec in pass1_segments:
             seg_id = str(seg_spec.get("id") or "seg")
+            if on_progress:
+                on_progress(f"Pass 2: preparing reframe samples for {seg_id}…")
             page = build_segment_page(
                 src,
                 clip_id,
@@ -853,10 +936,16 @@ def generate_edl_2pass(
             )
             p2_pages.append(page)
             p2_results[seg_id] = run_pass2_reframe(key, model, seg_spec, page, on_progress=on_progress)
+            if on_edl_update:
+                on_edl_update(deepcopy(validate_and_to_edl(src, contact_card, p1_res, p2_results)))
     elif on_progress:
-        on_progress("Flat clip detected — skipping Pass 2 360° reframing.")
+        on_progress("Pass 2: skipped (flat video has no 360° reframing).")
 
     edl = validate_and_to_edl(src, contact_card, p1_res, p2_results)
+    if on_edl_update:
+        on_edl_update(deepcopy(edl))
+    if on_progress:
+        on_progress("Pass 3: preparing rendered-preview refinement…")
     p3_trace = refine_edl_pass3(
         src,
         edl,
@@ -866,6 +955,9 @@ def generate_edl_2pass(
         max_iters=refine_iters,
         num_samples=refine_samples,
         on_progress=on_progress,
+        on_preview_frame=on_preview_frame,
+        on_result=on_pass3_result,
+        on_edl_update=on_edl_update,
     )
     meta = {
         "model": model,
@@ -888,7 +980,7 @@ def _main() -> int:
     parser.add_argument("--work-dir", default=r"D:\Programs\osv_llm_edl_tmp", help="Temp folder on D: for composite JPEG pages")
     parser.add_argument("--out", default="", help="Output EDL JSON path")
     parser.add_argument("--model", default=DEFAULT_GEMINI_MODEL, help="Gemini model name")
-    parser.add_argument("--max-segments", type=int, default=5, help="Max EDL segments in Pass 1")
+    parser.add_argument("--max-segments", type=int, default=None, help="Optional Pass 1 cap; default is the number of non-silence Contact Sheet events")
     parser.add_argument("--refine-iters", type=int, default=1, help="Max Pass 3 preview_reframe refinement iterations (0 to disable)")
     parser.add_argument("--refine-model", default="", help="Optional override Gemini model for Pass 3 refinement")
     parser.add_argument("--refine-existing", default="", help="Run Pass 3 refinement directly on an existing AI EDL JSON (skips Pass 1 & 2)")

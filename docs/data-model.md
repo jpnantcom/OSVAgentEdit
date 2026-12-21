@@ -31,7 +31,7 @@ Speech `transcript_clean` is display guidance; `transcript_raw` is preserved. AS
 
 Paths are resolved against the EDL directory and optional media root. Missing reframe values receive model defaults. `save_edl()` serializes EDL/reframe-plan-specific values; normal project saves persist the model into DuckDB rather than rewriting source EDL JSON files.
 
-`contact_sheet_to_edl(source_path, contact_card)` is a separate deterministic conversion. It maps each Contact Sheet speech/silence event to one segment, uses the event’s absolute source range, preserves the event dictionary in `EDLSegment.raw`, and creates no keyframes. It does not invoke `llm_edl.py`.
+`contact_sheet_to_edl(source_path, contact_card)` remains a deterministic conversion utility. The current Storyboard **Add To Timeline** action instead inserts the validated EDL returned by `llm_edl.generate_edl_2pass()`.
 
 ## DuckDB Project Schema (`SCHEMA_VERSION = "2"`)
 

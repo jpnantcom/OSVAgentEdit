@@ -85,9 +85,10 @@ class DualTrackTimeline(tk.Frame):
             fg=M3["on_surface_dim"],
             font=("Segoe UI", 7, "bold"),
         ).pack(side=tk.LEFT)
+        self._top_hint_var = tk.StringVar(value="Click to open EDL  ·  Drag to reorder")
         tk.Label(
             top_hdr,
-            text="Click to open EDL  ·  Drag to reorder",
+            textvariable=self._top_hint_var,
             bg=M3["surface_low"],
             fg=M3["on_surface_dim"],
             font=("Segoe UI", 7),
@@ -157,6 +158,7 @@ class DualTrackTimeline(tk.Frame):
         if selected_edl_idx != self._selected_edl_idx:
             self._bot_canvas.xview_moveto(0.0)
         self._blocked = blocked
+        self._top_hint_var.set("Locked during analysis" if blocked else "Click to open EDL  ·  Drag to reorder")
         self._selected_edl_idx = selected_edl_idx
         self._selected_sec_idx = selected_sec_idx
         self._playhead_sec = playhead_sec
@@ -200,25 +202,14 @@ class DualTrackTimeline(tk.Frame):
         self._top_boxes.clear()
         w, h = max(1, c.winfo_width()), max(1, c.winfo_height())
 
-        if self._blocked:
-            c.configure(scrollregion=(0, 0, w, h))
-            c.create_text(
-                w // 2,
-                h // 2,
-                text="Timeline locked while analyzing sources…",
-                fill=M3["on_surface_muted"],
-                font=FONTS["body"],
-            )
-            return
-
         proj = self._get_project()
         if not proj.edls:
             c.configure(scrollregion=(0, 0, w, h))
             c.create_text(
                 w // 2,
                 h // 2,
-                text="No clips on timeline yet.",
-                fill=M3["on_surface_dim"],
+                text="Timeline locked while analysis runs…" if self._blocked else "No clips on timeline yet.",
+                fill=M3["on_surface_muted"] if self._blocked else M3["on_surface_dim"],
                 font=FONTS["caption"],
             )
             return
@@ -360,22 +351,16 @@ class DualTrackTimeline(tk.Frame):
         self._bot_boxes.clear()
         w, h = max(1, c.winfo_width()), max(1, c.winfo_height())
 
-        if self._blocked:
-            self._bot_title_var.set("EDL VIEW")
-            self._bot_hint_var.set("Locked during analysis")
-            c.configure(scrollregion=(0, 0, w, h))
-            return
-
         proj = self._get_project()
+        self._bot_hint_var.set("Locked during analysis" if self._blocked else "Select a clip above to view slices & keyframes")
         if not (0 <= self._selected_edl_idx < len(proj.edls)):
             self._bot_title_var.set("EDL VIEW")
-            self._bot_hint_var.set("Select a clip above to view slices & keyframes")
             c.configure(scrollregion=(0, 0, w, h))
             c.create_text(
                 w // 2,
                 h // 2,
-                text="Click a clip on Clip Overview above to edit its EDL slices & keyframes",
-                fill=M3["on_surface_dim"],
+                text="Timeline locked while analysis runs…" if self._blocked else "Click a clip on Clip Overview above to edit its EDL slices & keyframes",
+                fill=M3["on_surface_muted"] if self._blocked else M3["on_surface_dim"],
                 font=FONTS["caption"],
             )
             return
@@ -384,7 +369,9 @@ class DualTrackTimeline(tk.Frame):
         total = doc.total_duration_sec
         name = doc.name or (doc.path.stem if doc.path else f"Clip {self._selected_edl_idx + 1}")
         self._bot_title_var.set(f"EDL VIEW · {name}  ({total:.1f}s)")
-        self._bot_hint_var.set("Drag slice edges to extend/trim  ·  Click slice to set keyframes")
+        self._bot_hint_var.set(
+            "Locked during analysis" if self._blocked else "Drag slice edges to extend/trim  ·  Click slice to set keyframes"
+        )
 
         if total <= 0 or not doc.segments:
             c.configure(scrollregion=(0, 0, w, h))

@@ -17,7 +17,7 @@ Audience: coding agents and LLMs modifying this repository. These documents desc
 - Source-media event times and EDL segment `in_sec`/`out_sec` are absolute seconds in the source clip. A project timeline concatenates EDL segments by duration; it is not a source-file-time ruler.
 - Reframe keyframe `t_sec` values are relative to the start of their EDL segment.
 - The right Storyboard panel has a project-wide EDL overview and a selected-source Contact Sheet detail view. Source-card selection changes the right panel; the center remains the preview.
-- **Do not conflate** `contact_sheet_to_edl()` with `llm_edl.py`: the former copies Contact Sheet speech/silence events into an EDL without network/LLM calls or generated keyframes. `llm_edl.py` is a separate Gemini-based CLI workflow.
+- `contact_sheet_to_edl()` remains a deterministic Contact Sheet-to-EDL utility, but the UI **Add To Timeline** action uses `llm_edl.generate_edl_2pass()` and its Gemini Pass 1/2/3 pipeline. Passes 2/3 skip 360° reframing when the source is flat.
 - The app’s OpenOSV integration is the `osvpy.dll` native library wrapped by `osvpy.py` (`ctypes`). It is not an `osvtool.exe`-per-frame renderer.
 - Avoid assumptions about sample footage, drive letters, DLL availability, or optional Whisper/Gemini credentials. Resolve paths from project/source metadata and existing configuration.
 - Folder scans add newly found paths to the existing project source list; they do not replace the list. `ProjectDocument.add_source()` de-duplicates resolved paths.

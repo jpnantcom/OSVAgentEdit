@@ -19,7 +19,8 @@
 
 - [`osvpy.py`](../osvpy.py) — `ctypes` wrapper for native `osvpy.dll`; `OsvClip` renders 360 views and `OsvVideoClip` decodes flat video frames.
 - [`osv_renderer.py`](../osv_renderer.py) — Asynchronous latest-wins preview renderer, in-memory render cache, DLL discovery/configuration, clip reuse.
-- [`llm_edl.py`](../llm_edl.py) — Independent Gemini vision EDL CLI: page preparation, Pass 1 segment selection, Pass 2 360 reframing, optional Pass 3 preview refinement, validation/export.
+- [`llm_edl.py`](../llm_edl.py) — Shared Gemini EDL pipeline and CLI: page preparation, Pass 1 segment selection, Pass 2 360 reframing, Pass 3 preview refinement, validation/export. `app_ui.py` calls `generate_edl_2pass()` for Contact Sheet insertion.
+- [`EDL_Prompt.md`](../EDL_Prompt.md) — Editable prompt templates for the three Gemini passes; `llm_edl.py` loads the named section and substitutes runtime values.
 
 ## Tests, Launch, Dependencies
 

@@ -3,17 +3,18 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 import threading
 import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from PIL import Image, ImageTk
 
 from contact_card import build_contact_card
 from contact_sheet_view import ContactSheetView
-from edl_model import EDLDocument, EDLSegment, contact_sheet_to_edl, load_edl
+from edl_model import EDLDocument, EDLSegment, load_edl
 from osv_renderer import OpenOSVRenderer, RenderRequest, RenderResult
 from project_store import (
     ProjectDocument,
@@ -36,6 +37,9 @@ from ui_theme import (
     make_placeholder_thumb,
     parse_clip_datetime,
 )
+
+if TYPE_CHECKING:
+    from llm_edl import PreviewSample
 
 SUPPORTED_MEDIA_EXTS = {".osv", ".mp4", ".mov", ".m4v", ".mkv", ".avi"}
 IGNORED_DIR_NAMES = {
@@ -224,6 +228,11 @@ class OSVAgentEditApp:
         self._thumb_photos: dict[str, ImageTk.PhotoImage] = {}
 
         self._analyzing_sources = False
+        self._llm_edl_running = False
+        self._llm_edl_project: ProjectDocument | None = None
+        self._llm_edl_source_path: str | None = None
+        self._llm_edl_draft_id: str | None = None
+        self._llm_preview_issue = ""
         self._analysis_total = 0
         self._analysis_done = 0
         self._analysis_current_path = ""
@@ -456,6 +465,18 @@ class OSVAgentEditApp:
         self._sb_lock_msg.pack()
 
         self._sb_contact = tk.Frame(self._sb_body, bg=M3["surface"])
+        self._llm_progress_var = tk.StringVar(value="")
+        self._llm_progress_label = tk.Label(
+            self._sb_contact,
+            textvariable=self._llm_progress_var,
+            bg=M3["surface"],
+            fg=M3["primary"],
+            font=FONTS["caption"],
+            anchor=tk.W,
+            justify=tk.LEFT,
+            wraplength=280,
+        )
+        self._llm_progress_bar = MaterialProgressBar(self._sb_contact, height=3, bg=M3["surface"])
         self._storyboard_contact_sheet = ContactSheetView(self._sb_contact, get_dll_path=lambda: self.renderer.dll_path)
         self._storyboard_contact_sheet.pack(fill=tk.BOTH, expand=True)
         self._add_contact_sheet_btn = MaterialButton(
@@ -477,8 +498,11 @@ class OSVAgentEditApp:
         transport = tk.Frame(tl_panel, bg=M3["surface_container"], padx=14, pady=8)
         transport.pack(fill=tk.X)
         tk.Label(transport, text="TIMELINE", bg=M3["surface_container"], fg=M3["primary"], font=FONTS["label"]).pack(side=tk.LEFT, padx=(0, 14))
+        self._timeline_transport_buttons: list[MaterialButton] = []
         for label, fn in (("|<", lambda: self._set_playhead(0.0)), ("-1s", lambda: self._step_sec(-1.0)), ("-1f", lambda: self._step_frames(-1)), ("+1f", lambda: self._step_frames(1)), ("+1s", lambda: self._step_sec(1.0)), (">|", self._jump_end)):
-            MaterialButton(transport, text=label, variant="tonal", height=26, padx=9, radius=8, bg=M3["surface_container"], command=fn).pack(side=tk.LEFT, padx=2)
+            button = MaterialButton(transport, text=label, variant="tonal", height=26, padx=9, radius=8, bg=M3["surface_container"], command=fn)
+            button.pack(side=tk.LEFT, padx=2)
+            self._timeline_transport_buttons.append(button)
         self.timecode_var = tk.StringVar(value="00:00.000 / 00:00.000")
         tk.Label(transport, textvariable=self.timecode_var, bg=M3["surface_container"], fg=M3["on_surface"], font=FONTS["mono"]).pack(side=tk.RIGHT)
 
@@ -528,6 +552,7 @@ class OSVAgentEditApp:
         self.selected_src_idx = -1
         self.playhead_sec = 0.0
         self._current_image = None
+        self._llm_preview_issue = ""
         self._analysis_total = 0
         self._analysis_done = 0
         self._analysis_current_path = ""
@@ -643,7 +668,7 @@ class OSVAgentEditApp:
         self._analyzing_sources = blocked
         self._select_folder_btn.set_enabled(not blocked)
         self._reanalyze_btn.set_enabled(not blocked)
-        self._rm_edl_btn.set_enabled(not blocked)
+        self._rm_edl_btn.set_enabled(not blocked and not self._llm_edl_running)
         if blocked:
             self._sb_content.pack_forget()
             self._sb_contact.pack_forget()
@@ -752,9 +777,16 @@ class OSVAgentEditApp:
         self._rm_edl_btn.pack_forget()
         self._sb_back_btn.pack(side=tk.RIGHT)
         self._sb_contact.pack(fill=tk.BOTH, expand=True)
+        if not self._llm_edl_running:
+            self._llm_progress_var.set("")
+            self._llm_progress_label.pack_forget()
+            self._llm_progress_bar.pack_forget()
+            self._add_contact_sheet_btn.set_text("Add To Timeline")
+            self._llm_preview_issue = ""
+            self._redraw_preview_canvas()
         self._storyboard_contact_sheet.show_source(src)
         events = (src.contact_card or {}).get("events") or []
-        self._add_contact_sheet_btn.set_enabled(bool(events) and not self._analyzing_sources)
+        self._add_contact_sheet_btn.set_enabled(bool(events) and not self._analyzing_sources and not self._llm_edl_running)
 
     def _show_global_storyboard(self) -> None:
         if self._analyzing_sources:
@@ -952,15 +984,38 @@ class OSVAgentEditApp:
         scale = min(cw / iw, ch / ih)
         self._photo = ImageTk.PhotoImage(self._current_image.resize((max(1, int(iw * scale)), max(1, int(ih * scale))), Image.Resampling.BILINEAR))
         c.create_image(cw // 2, ch // 2, image=self._photo, anchor=tk.CENTER)
+        self._draw_llm_preview_issue(c, cw, ch)
+
+    def _draw_llm_preview_issue(self, canvas: tk.Canvas, width: int, height: int) -> None:
+        issue = self._llm_preview_issue.strip()
+        if not issue or width < 100 or height < 80:
+            return
+        if len(issue) > 360:
+            issue = issue[:357] + "..."
+        box_top = max(8, height - 76)
+        outline = M3["warning"] if "needs_adjust" in self._llm_preview_issue else M3["outline_variant"]
+        canvas.create_rectangle(10, box_top, width - 10, height - 10, fill=M3["surface_container"], outline=outline)
+        canvas.create_text(
+            18,
+            box_top + 7,
+            text=issue,
+            anchor=tk.NW,
+            fill=M3["on_surface"],
+            font=FONTS["caption"],
+            width=max(80, width - 38),
+            justify=tk.LEFT,
+        )
 
     def _add_edl_dialog(self) -> None:
-        if self._analyzing_sources:
+        if self._analyzing_sources or self._llm_edl_running:
             return
         paths = filedialog.askopenfilenames(title="Add EDL JSON Script(s)", filetypes=[("JSON files", "*.json"), ("All files", "*.*")])
         if paths:
             self.add_edl_files(list(paths))
 
     def add_edl_files(self, paths: list[str]) -> None:
+        if self._llm_edl_running:
+            return
         added = False
         first_new_idx = len(self.project.edls)
         for p in paths:
@@ -987,25 +1042,282 @@ class OSVAgentEditApp:
 
     def _add_contact_sheet_to_timeline(self) -> None:
         idx = self._active_storyboard_source_idx
-        if self._analyzing_sources or idx is None or not (0 <= idx < len(self.project.sources)):
+        if self._analyzing_sources or self._llm_edl_running or idx is None or not (0 <= idx < len(self.project.sources)):
             return
         src = self.project.sources[idx]
-        try:
-            doc = contact_sheet_to_edl(src.file_path, src.contact_card)
-        except ValueError as exc:
-            messagebox.showerror("Cannot Add Contact Sheet", str(exc))
+        if not (src.contact_card or {}).get("events"):
+            messagebox.showerror("Cannot Add To Timeline", "The selected Contact Sheet has no events to analyze.")
             return
 
-        edl_idx = len(self.project.edls)
-        self.project.add_edl(doc)
-        self.selected_edl_idx = edl_idx
-        self.selected_sec_idx = 0
-        self.playhead_sec = self.project.start_time_for(edl_idx, 0)
-        self._show_global_storyboard()
+        self._llm_edl_running = True
+        project = self.project
+        if self._llm_edl_project is not project or self._llm_edl_source_path != src.file_path:
+            self._llm_edl_draft_id = None
+        self._llm_edl_project = project
+        self._llm_edl_source_path = src.file_path
+        self._llm_preview_issue = ""
+        self._redraw_preview_canvas()
+        if self._scrub_after_id:
+            self.root.after_cancel(self._scrub_after_id)
+            self._scrub_after_id = None
+        self._req_id += 1
+        self._add_contact_sheet_btn.set_text("Analyzing…")
+        self._add_contact_sheet_btn.set_enabled(False)
+        self._rm_edl_btn.set_enabled(False)
+        for button in self._timeline_transport_buttons:
+            button.set_enabled(False)
+        self._set_llm_progress("Pass 1: starting EDL analysis…")
+        self._draw_timeline()
+        threading.Thread(
+            target=self._generate_contact_sheet_edl,
+            args=(project, src.file_path, dict(src.contact_card)),
+            daemon=True,
+        ).start()
+
+    def _queue_llm_progress(self, message: str) -> None:
+        if self._analysis_stop:
+            return
+        self.root.after(0, lambda text=message: self._set_llm_progress(text))
+
+    def _queue_llm_draft_update(
+        self,
+        project: ProjectDocument,
+        doc: EDLDocument,
+        pass1_complete: bool = False,
+    ) -> None:
+        if self._analysis_stop:
+            return
+        self.root.after(
+            0,
+            lambda target=project, draft=doc, is_pass1=pass1_complete:
+                self._apply_llm_draft_update(target, draft, is_pass1),
+        )
+
+    def _apply_llm_draft_update(self, project: ProjectDocument, doc: EDLDocument, pass1_complete: bool) -> None:
+        if self.project is not project or not self._llm_edl_running:
+            return
+        if not doc.segments:
+            if pass1_complete:
+                self._set_llm_progress("Pass 1 completed without any valid EDL segments.")
+            return
+        self._upsert_llm_draft(project, doc)
+        if pass1_complete:
+            self._set_llm_progress("Pass 1 complete — draft shown in the timeline.")
+
+    def _upsert_llm_draft(self, project: ProjectDocument, doc: EDLDocument) -> int | None:
+        if self.project is not project or not doc.segments:
+            return None
+
+        draft_idx = next(
+            (idx for idx, existing in enumerate(project.edls) if existing.edl_id == self._llm_edl_draft_id),
+            None,
+        ) if self._llm_edl_draft_id else None
+        old_doc = project.edls[draft_idx] if draft_idx is not None else None
+        old_segment_id: str | None = None
+        old_local_sec = 0.0
+        if (
+            old_doc is not None
+            and self.selected_edl_idx == draft_idx
+            and 0 <= self.selected_sec_idx < len(old_doc.segments)
+        ):
+            old_seg = old_doc.segments[self.selected_sec_idx]
+            old_segment_id = old_seg.id
+            edl_start = project.start_time_for(draft_idx, self.selected_sec_idx)
+            old_local_sec = max(0.0, min(self.playhead_sec - edl_start, old_seg.duration_sec))
+
+        if draft_idx is None:
+            project.add_edl(doc)
+            draft_idx = len(project.edls) - 1
+            self._llm_edl_draft_id = doc.edl_id
+        else:
+            doc.edl_id = project.edls[draft_idx].edl_id
+            project.edls[draft_idx] = doc
+
+        new_sec_idx = next(
+            (idx for idx, seg in enumerate(doc.segments) if seg.id == old_segment_id),
+            0,
+        )
+        self.selected_edl_idx = draft_idx
+        self.selected_sec_idx = new_sec_idx
+        self.playhead_sec = project.start_time_for(draft_idx, new_sec_idx) + min(
+            old_local_sec,
+            doc.segments[new_sec_idx].duration_sec,
+        )
         self._rebuild_storyboard_tree()
-        self._select_section(edl_idx, 0, jump_playhead=False)
+        self._select_section(draft_idx, new_sec_idx, jump_playhead=False)
         self._draw_timeline()
         self._update_project_header()
+        return draft_idx
+
+    def _queue_llm_preview_frame(self, project: ProjectDocument, sample: PreviewSample) -> None:
+        if self._analysis_stop:
+            return
+        self.root.after(0, lambda target=project, frame=sample: self._show_llm_preview_frame(target, frame))
+
+    def _show_llm_preview_frame(self, project: ProjectDocument, sample: PreviewSample) -> None:
+        if self.project is not project or not self._llm_edl_running or not self._llm_edl_draft_id:
+            return
+        draft_idx = next(
+            (idx for idx, doc in enumerate(project.edls) if doc.edl_id == self._llm_edl_draft_id),
+            None,
+        )
+        if draft_idx is None:
+            return
+        doc = project.edls[draft_idx]
+        sec_idx = next(
+            (idx for idx, seg in enumerate(doc.segments) if seg.id == sample.segment_id),
+            None,
+        )
+        if sec_idx is None:
+            return
+
+        seg = doc.segments[sec_idx]
+        local_sec = max(0.0, min(sample.source_sec - seg.in_sec, seg.duration_sec))
+        self.selected_edl_idx = draft_idx
+        self.selected_sec_idx = sec_idx
+        self.playhead_sec = project.start_time_for(draft_idx, sec_idx) + local_sec
+        self._updating_controls = True
+        self.yaw_var.set(sample.yaw)
+        self.pitch_var.set(sample.pitch)
+        self.fov_var.set(sample.fov)
+        self.stab_var.set(sample.stab)
+        self._updating_controls = False
+        self._refresh_kf_ui(doc, seg)
+        self._current_image = sample.image
+        self._req_id += 1
+        if self._scrub_after_id:
+            self.root.after_cancel(self._scrub_after_id)
+            self._scrub_after_id = None
+        self.timecode_var.set(f"{self._fmt_tc(self.playhead_sec)} / {self._fmt_tc(project.total_duration_sec)}")
+        self.render_status_var.set(
+            f"Pass 3 · {sample.segment_id} · f{sample.frame_index} · yaw {sample.yaw:.0f}° / pitch {sample.pitch:.0f}° / fov {sample.fov:.0f}°"
+        )
+        self._draw_timeline()
+        self._redraw_preview_canvas()
+        self._set_llm_progress(f"Pass 3: viewing {sample.segment_id} at {sample.source_sec:.2f}s")
+
+    def _queue_llm_preview_issue(self, project: ProjectDocument, segment_id: str, status: str, issue: str) -> None:
+        if self._analysis_stop:
+            return
+        self.root.after(
+            0,
+            lambda target=project, sid=segment_id, result=status, details=issue:
+                self._show_llm_preview_issue(target, sid, result, details),
+        )
+
+    def _show_llm_preview_issue(self, project: ProjectDocument, segment_id: str, status: str, issue: str) -> None:
+        if self.project is not project or not self._llm_edl_running:
+            return
+        description = issue or ("No issue identified; the framing was accepted." if status == "ok" else "No issue description returned.")
+        self._llm_preview_issue = f"Pass 3 · {segment_id} ({status}): {description}"
+        self._redraw_preview_canvas()
+        self._set_llm_progress(f"Pass 3: {segment_id} {status} — {description}")
+
+    def _set_llm_progress(self, message: str) -> None:
+        self._llm_progress_var.set(message)
+        if not self._llm_progress_label.winfo_manager():
+            self._llm_progress_label.pack(fill=tk.X, padx=10, pady=(4, 0), before=self._add_contact_sheet_btn)
+        if not self._llm_progress_bar.winfo_manager():
+            self._llm_progress_bar.pack(fill=tk.X, padx=10, pady=(3, 0), before=self._add_contact_sheet_btn)
+        if message.startswith("Pass 3: rendering preview"):
+            self._llm_preview_issue = ""
+            self._redraw_preview_canvas()
+        self._llm_progress_label.configure(fg=M3["primary"])
+        if message.startswith("Pass 1"):
+            self._llm_progress_bar.set_progress(0.12, M3["primary"])
+        elif message.startswith("Pass 2"):
+            self._llm_progress_bar.set_progress(0.42, M3["primary"])
+        elif message.startswith("Pass 3"):
+            self._llm_progress_bar.set_progress(0.76, M3["primary"])
+        elif "complete" in message.lower():
+            self._llm_progress_bar.set_progress(1.0, M3["success"])
+            self._llm_progress_label.configure(fg=M3["success"])
+        elif "failed" in message.lower():
+            self._llm_progress_bar.set_progress(1.0, M3["error"])
+            self._llm_progress_label.configure(fg=M3["error"])
+        self._global_status_var.set(message)
+
+    def _generate_contact_sheet_edl(
+        self,
+        project: ProjectDocument,
+        source_path: str,
+        contact_card: dict[str, Any],
+    ) -> None:
+        doc: EDLDocument | None = None
+        error: str | None = None
+        try:
+            from llm_edl import generate_edl_2pass
+
+            with TemporaryDirectory(prefix="osv_agent_edit_llm_") as work_dir:
+                doc, _meta = generate_edl_2pass(
+                    source_path,
+                    contact_card,
+                    work_dir,
+                    refine_iters=1,
+                    on_progress=self._queue_llm_progress,
+                    on_pass1_complete=lambda draft: self._queue_llm_draft_update(project, draft, pass1_complete=True),
+                    on_edl_update=lambda draft: self._queue_llm_draft_update(project, draft),
+                    on_preview_frame=lambda sample: self._queue_llm_preview_frame(project, sample),
+                    on_pass3_result=lambda segment_id, status, issue: self._queue_llm_preview_issue(
+                        project, segment_id, status, issue
+                    ),
+                )
+            if not doc.segments:
+                raise RuntimeError("The LLM did not return any valid EDL segments.")
+        except Exception as exc:
+            error = str(exc)
+        if self._analysis_stop:
+            return
+        self.root.after(
+            0,
+            lambda target=project, result=doc, failure=error: self._finish_contact_sheet_edl(target, result, failure),
+        )
+
+    def _finish_contact_sheet_edl(
+        self,
+        project: ProjectDocument,
+        doc: EDLDocument | None,
+        error: str | None,
+    ) -> None:
+        self._llm_edl_running = False
+        active_idx = self._active_storyboard_source_idx
+        active_events = (
+            (self.project.sources[active_idx].contact_card or {}).get("events") or []
+            if active_idx is not None and 0 <= active_idx < len(self.project.sources)
+            else []
+        )
+        self._add_contact_sheet_btn.set_enabled(bool(active_events) and not self._analyzing_sources)
+        self._rm_edl_btn.set_enabled(not self._analyzing_sources)
+        for button in self._timeline_transport_buttons:
+            button.set_enabled(not self._analyzing_sources)
+        self._draw_timeline()
+        if self.project is not project:
+            self._llm_edl_project = None
+            self._llm_edl_source_path = None
+            self._llm_edl_draft_id = None
+            self._llm_preview_issue = ""
+            self._redraw_preview_canvas()
+            self._set_llm_progress("LLM result discarded because the project changed.")
+            messagebox.showwarning("Project Changed", "The project changed during LLM analysis. The generated EDL was not added.")
+            return
+
+        if error or doc is None:
+            self._add_contact_sheet_btn.set_text("Retry")
+            self._set_llm_progress(f"LLM analysis failed: {error or 'The LLM returned no EDL.'}")
+            return
+
+        edl_idx = self._upsert_llm_draft(project, doc)
+        if edl_idx is None:
+            self._add_contact_sheet_btn.set_text("Retry")
+            self._set_llm_progress("LLM analysis returned an empty EDL.")
+            return
+        self._show_global_storyboard()
+        self._rebuild_storyboard_tree()
+        self._draw_timeline()
+        self._update_project_header()
+        self._add_contact_sheet_btn.set_text("Add To Timeline")
+        self._set_llm_progress("LLM analysis complete — EDL added to timeline.")
+        self._schedule_render(immediate=True)
 
         if self.project.path is not None:
             try:
@@ -1013,9 +1325,12 @@ class OSVAgentEditApp:
                 self._mark_saved()
             except Exception as exc:
                 messagebox.showerror("Save failed", str(exc))
+        self._llm_edl_project = None
+        self._llm_edl_source_path = None
+        self._llm_edl_draft_id = None
 
     def _remove_selected_edl(self) -> None:
-        if self._analyzing_sources or not (0 <= self.selected_edl_idx < len(self.project.edls)):
+        if self._analyzing_sources or self._llm_edl_running or not (0 <= self.selected_edl_idx < len(self.project.edls)):
             return
         doc = self.project.edls[self.selected_edl_idx]
         if not messagebox.askyesno("Remove EDL", f"Remove '{doc.name}' from the project?"):
@@ -1042,7 +1357,7 @@ class OSVAgentEditApp:
                 self._sec_to_iid[(edl_idx, sec_idx)] = sec_iid
 
     def _on_tree_select(self, _event: tk.Event) -> None:
-        if self._analyzing_sources:
+        if self._analyzing_sources or self._llm_edl_running:
             return
         sel = self.tree.selection()
         if not sel:
@@ -1141,7 +1456,7 @@ class OSVAgentEditApp:
 
     def _on_reframe_changed(self) -> None:
         cur = self._current_segment()
-        if not cur or self._analyzing_sources:
+        if not cur or self._analyzing_sources or self._llm_edl_running:
             return
         doc, seg = cur
         yaw, pitch, fov = float(self.yaw_var.get()), float(self.pitch_var.get()), float(self.fov_var.get())
@@ -1158,14 +1473,14 @@ class OSVAgentEditApp:
         if not hasattr(self, "timeline_view"):
             return
         self.timeline_view.set_state(
-            blocked=self._analyzing_sources,
+            blocked=self._analyzing_sources or self._llm_edl_running,
             selected_edl_idx=self.selected_edl_idx,
             selected_sec_idx=self.selected_sec_idx,
             playhead_sec=self.playhead_sec,
         )
 
     def _on_timeline_select_edl(self, edl_idx: int) -> None:
-        if self._analyzing_sources or not (0 <= edl_idx < len(self.project.edls)):
+        if self._analyzing_sources or self._llm_edl_running or not (0 <= edl_idx < len(self.project.edls)):
             return
         self.selected_edl_idx = edl_idx
         doc = self.project.edls[edl_idx]
@@ -1176,14 +1491,14 @@ class OSVAgentEditApp:
             self._draw_timeline()
 
     def _on_timeline_select_section(self, edl_idx: int, sec_idx: int, seek_sec: float | None = None) -> None:
-        if self._analyzing_sources:
+        if self._analyzing_sources or self._llm_edl_running:
             return
         self._select_section(edl_idx, sec_idx, jump_playhead=(seek_sec is None))
         if seek_sec is not None:
             self._set_playhead(seek_sec)
 
     def _on_timeline_reorder_edl(self, from_idx: int, to_idx: int) -> None:
-        if self._analyzing_sources:
+        if self._analyzing_sources or self._llm_edl_running:
             return
         n = len(self.project.edls)
         if not (0 <= from_idx < n and 0 <= to_idx < n) or from_idx == to_idx:
@@ -1206,7 +1521,7 @@ class OSVAgentEditApp:
                 pass
 
     def _on_timeline_segment_trimmed(self, edl_idx: int, sec_idx: int) -> None:
-        if self._analyzing_sources or not (0 <= edl_idx < len(self.project.edls)):
+        if self._analyzing_sources or self._llm_edl_running or not (0 <= edl_idx < len(self.project.edls)):
             return
         doc = self.project.edls[edl_idx]
         if not (0 <= sec_idx < len(doc.segments)):
@@ -1224,8 +1539,9 @@ class OSVAgentEditApp:
                 pass
 
     def _set_playhead(self, sec: float) -> None:
-        if self._analyzing_sources or self.project.total_duration_sec <= 0:
+        if self._analyzing_sources or self._llm_edl_running or self.project.total_duration_sec <= 0:
             return
+        self._llm_preview_issue = ""
         self.playhead_sec = max(0.0, min(sec, self.project.total_duration_sec))
         hit = self.project.segment_at(self.playhead_sec)
         if hit:
@@ -1243,7 +1559,7 @@ class OSVAgentEditApp:
         self._schedule_render(immediate=False)
 
     def _on_key_step(self, delta: float) -> None:
-        if self._workspace_view.winfo_ismapped() and not self._analyzing_sources:
+        if self._workspace_view.winfo_ismapped() and not self._analyzing_sources and not self._llm_edl_running:
             self._step_sec(delta)
 
     def _step_sec(self, delta: float) -> None:
@@ -1269,7 +1585,7 @@ class OSVAgentEditApp:
 
     def _dispatch_render(self) -> None:
         self._scrub_after_id = None
-        if self._analyzing_sources:
+        if self._analyzing_sources or self._llm_edl_running:
             return
         hit = self.project.segment_at(self.playhead_sec)
         if not hit:

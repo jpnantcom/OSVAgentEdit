@@ -35,6 +35,7 @@ Two mutually exclusive views:
 
 - **Project EDL overview:** Tree of EDL documents and their segments, selection/details, and Remove action.
 - **Source Contact Sheet:** Heading `Contact Sheet for <clip>`, scrollable event sections with a colored title combining capture time, clip offset, and dialog/silence label, thumbnails, an **↑ Storyboard** return action, and a full-width **Add To Timeline** action. No thumbnail reload control or ready-count status is displayed; each event's frame-group card is the outer visual block.
+- **Add To Timeline execution:** Runs the Gemini EDL pipeline on a worker thread and shows its status/progress below the Contact Sheet, beside the bottom action. The Pass 1 draft appears immediately in the main timeline, which remains visible but locked. During Pass 3, the preview follows each sample at its exact time/reframe; the model's issue description is overlaid on the preview. Failures remain inline and change the action to **Retry** without a popup.
 
 The Contact Sheet renderer shows four yaw views for 360 media. Flat-media speech events show representative frames; flat silence uses one-second samples grouped in four-second blocks. The lower Add action is disabled when the source has no events.
 

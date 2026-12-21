@@ -7,7 +7,7 @@ LLM-oriented architecture, UI, data-model, and pipeline documentation is in [`do
 ## Layout
 - **Sources:** Browse analyzed clips and select a working folder for recursive ingestion.
 - **Preview:** Live OpenOSV frame preview with interactive `yaw` / `pitch` / `fov` / `stab` controls.
-- **Storyboard:** The project EDL overview switches to a selected source's Contact Sheet. Use **↑ Storyboard** to return to the project overview. **Add To Timeline** copies its dialog and silence events into a new timeline EDL without LLM processing or generated reframe keyframes.
+- **Storyboard:** The project EDL overview switches to a selected source's Contact Sheet. Use **↑ Storyboard** to return to the project overview. **Add To Timeline** runs the three-pass Gemini EDL workflow with live progress; its Pass 1 draft appears in the visible-but-locked timeline. During Pass 3 the preview follows the exact samples/reframe and shows the model's issue description. Flat clips skip 360° reframing passes.
 - **Timeline:** The clip overview and selected EDL slices share a two-track timeline with drag-to-reorder and slice trimming.
 
 ## DuckDB Project Format (`.duckdb`)
