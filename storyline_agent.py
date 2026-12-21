@@ -11,14 +11,19 @@ from PIL import Image
 
 from edl_model import EDLDocument
 from llm_edl import (
-    DEFAULT_ENV_PATH,
-    DEFAULT_GEMINI_MODEL,
     PageArtifact,
-    _call_gemini_json,
     _draw_strip,
     _fetch_yaw_tiles,
     _save_pages,
-    load_gemini_key,
+)
+from llm_service import (
+    DEFAULT_ENV_PATH,
+    DEFAULT_GEMINI_MODEL,
+    DEFAULT_LLM_PROVIDER,
+    DEFAULT_OLLAMA_BASE_URL,
+    LLMService,
+    create_llm_service,
+    default_model_for_provider,
 )
 from project_store import ProjectDocument, SourceMediaItem, load_project, save_project
 
@@ -314,6 +319,7 @@ def validate_storyline_plan(
     raw_result: dict[str, Any],
     ref_to_source: dict[str, SourceMediaItem],
     *,
+    provider: str = "gemini",
     model: str = DEFAULT_GEMINI_MODEL,
     mode: str = "single_pass",
     user_goal: str = "",
@@ -380,6 +386,7 @@ def validate_storyline_plan(
 
     plan: dict[str, Any] = {
         "version": 1,
+        "provider": provider,
         "model": model,
         "mode": mode,
         "created_at": datetime.now(timezone.utc).isoformat(),
@@ -449,7 +456,10 @@ def build_storyline(
     *,
     user_goal: str = "",
     api_key: str | None = None,
-    model: str = DEFAULT_GEMINI_MODEL,
+    model: str | None = None,
+    provider: str | None = None,
+    ollama_base_url: str | None = None,
+    llm_service: LLMService | None = None,
     single_pass_max_clips: int = DEFAULT_SINGLE_PASS_MAX_CLIPS,
     triage_batch_size: int = DEFAULT_TRIAGE_BATCH_SIZE,
     rows_per_page: int = 5,
@@ -460,7 +470,12 @@ def build_storyline(
     if not indexed:
         raise ValueError("No analyzed source clips are ready for StorylineAgent.")
 
-    key = api_key or load_gemini_key()
+    service = llm_service or create_llm_service(
+        provider,
+        model=model,
+        api_key=api_key,
+        ollama_base_url=ollama_base_url,
+    )
     work = Path(work_dir)
     ref_to_source = dict(indexed)
     goal_text = user_goal.strip() or "(none — choose the strongest natural story arc)"
@@ -486,7 +501,7 @@ def build_storyline(
             user_goal=goal_text,
             manifest_json=json.dumps(manifest, ensure_ascii=False),
         )
-        raw_plan = _call_gemini_json(key, model, prompt, [p.path for p in pages], STORYLINE_PLAN_SCHEMA)
+        raw_plan = service.generate_json(prompt, [p.path for p in pages], STORYLINE_PLAN_SCHEMA)
     else:
         mode = "map_reduce"
         batch_size = max(1, int(triage_batch_size))
@@ -515,8 +530,8 @@ def build_storyline(
                 user_goal=goal_text,
                 manifest_json=json.dumps(manifest, ensure_ascii=False),
             )
-            batch_res = _call_gemini_json(
-                key, model, prompt, [p.path for p in pages], STORYLINE_TRIAGE_SCHEMA
+            batch_res = service.generate_json(
+                prompt, [p.path for p in pages], STORYLINE_TRIAGE_SCHEMA
             )
             triage_raw.append(batch_res)
             for item in batch_res.get("clips") or []:
@@ -545,18 +560,20 @@ def build_storyline(
             user_goal=goal_text,
             triage_json=json.dumps(combined, ensure_ascii=False),
         )
-        raw_plan = _call_gemini_json(key, model, assemble_prompt, [], STORYLINE_PLAN_SCHEMA)
+        raw_plan = service.generate_json(assemble_prompt, [], STORYLINE_PLAN_SCHEMA)
 
     plan, drafts = validate_storyline_plan(
         raw_plan,
         ref_to_source,
-        model=model,
+        provider=service.provider,
+        model=service.model,
         mode=mode,
         user_goal=user_goal,
     )
     meta = {
         "mode": mode,
-        "model": model,
+        "provider": service.provider,
+        "model": service.model,
         "pages": [{"path": str(p.path), "bytes": p.size_bytes, "rows": len(p.labels)} for p in all_pages],
         "triage_raw": triage_raw,
         "raw_plan": raw_plan,
@@ -572,7 +589,9 @@ def _main() -> int:
     parser.add_argument("--work-dir", default=r"D:\Programs\osv_storyline_tmp", help="Temp folder for JPEG pages")
     parser.add_argument("--out", default="", help="Optional output JSON path for storyline plan report")
     parser.add_argument("--goal", default="", help="Optional user editorial goal")
-    parser.add_argument("--model", default=DEFAULT_GEMINI_MODEL, help="Gemini model name")
+    parser.add_argument("--provider", choices=("gemini", "ollama"), default=DEFAULT_LLM_PROVIDER, help="LLM backend provider")
+    parser.add_argument("--ollama-url", default=DEFAULT_OLLAMA_BASE_URL, help="Ollama server base URL")
+    parser.add_argument("--model", default="", help="Model name (defaults to GEMINI_MODEL or OLLAMA_MODEL)")
     parser.add_argument("--single-pass-max", type=int, default=DEFAULT_SINGLE_PASS_MAX_CLIPS)
     parser.add_argument("--batch-size", type=int, default=DEFAULT_TRIAGE_BATCH_SIZE)
     parser.add_argument("--apply", action="store_true", help="Write draft storyline clips back into the project .duckdb")
@@ -580,13 +599,21 @@ def _main() -> int:
     args = parser.parse_args()
 
     project: ProjectDocument = load_project(args.project_db)
-    api_key = load_gemini_key(args.env)
+    selected_model = args.model or default_model_for_provider(args.provider)
+    service = create_llm_service(
+        args.provider,
+        model=selected_model,
+        env_path=args.env,
+        ollama_base_url=args.ollama_url,
+    )
     plan, drafts, meta = build_storyline(
         project.sources,
         args.work_dir,
         user_goal=args.goal,
-        api_key=api_key,
-        model=args.model,
+        provider=args.provider,
+        model=selected_model,
+        ollama_base_url=args.ollama_url,
+        llm_service=service,
         single_pass_max_clips=args.single_pass_max,
         triage_batch_size=args.batch_size,
         on_progress=lambda m: print(m, flush=True),

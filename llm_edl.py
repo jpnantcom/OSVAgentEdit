@@ -16,12 +16,21 @@ from PIL import Image, ImageDraw, ImageFont
 
 from contact_sheet_view import YAW_ANGLES, _find_existing_thumb
 from edl_model import EDLDocument, EDLSegment, ReframeKeyframe
+from llm_service import (
+    DEFAULT_ENV_PATH,
+    DEFAULT_GEMINI_MODEL,
+    DEFAULT_LLM_PROVIDER,
+    DEFAULT_OLLAMA_BASE_URL,
+    GeminiLLMService,
+    LLMService,
+    create_llm_service,
+    default_model_for_provider,
+    load_gemini_key,
+)
 from osv_renderer import discover_osvpy_dll
 from osvpy import OsvClip, OsvVideoClip
 
 
-DEFAULT_GEMINI_MODEL = os.environ.get("GEMINI_MODEL") or "gemini-3.5-flash-lite"
-DEFAULT_ENV_PATH = Path(r"D:\Personal\.env")
 PROMPT_CONFIG_PATH = Path(__file__).resolve().with_name("EDL_Prompt.md")
 
 
@@ -350,6 +359,19 @@ def _call_gemini_json(
     response_schema: dict[str, Any],
     timeout_sec: int = 120,
 ) -> dict[str, Any]:
+    return GeminiLLMService(api_key=api_key, model=model).generate_json(
+        prompt_text, image_paths, response_schema, timeout_sec=timeout_sec
+    )
+
+
+def _unused_legacy_call_gemini_json(
+    api_key: str,
+    model: str,
+    prompt_text: str,
+    image_paths: list[Path],
+    response_schema: dict[str, Any],
+    timeout_sec: int = 120,
+) -> dict[str, Any]:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     parts: list[dict[str, Any]] = [{"text": prompt_text}]
     for p in image_paths:
@@ -471,6 +493,7 @@ def run_pass1_segments(
     *,
     max_segments: int = 5,
     on_progress: Callable[[str], None] | None = None,
+    llm_service: LLMService | None = None,
 ) -> dict[str, Any]:
     if on_progress:
         on_progress(f"Pass 1: selecting up to {max_segments} segments from {len(pages)} page(s)…")
@@ -480,6 +503,8 @@ def run_pass1_segments(
         duration_sec=compact.get("duration_sec"),
         contact_sheet_json=json.dumps(compact, ensure_ascii=False),
     )
+    if llm_service is not None:
+        return llm_service.generate_json(prompt, [p.path for p in pages], PASS1_SCHEMA)
     return _call_gemini_json(api_key, model, prompt, [p.path for p in pages], PASS1_SCHEMA)
 
 
@@ -490,6 +515,7 @@ def run_pass2_reframe(
     page: PageArtifact,
     *,
     on_progress: Callable[[str], None] | None = None,
+    llm_service: LLMService | None = None,
 ) -> dict[str, Any]:
     seg_id = str(seg_spec.get("id") or "seg")
     in_sec = float(seg_spec.get("in_sec") or 0.0)
@@ -505,6 +531,8 @@ def run_pass2_reframe(
         beat=seg_spec.get("beat"),
         subject_note=seg_spec.get("subject_note"),
     )
+    if llm_service is not None:
+        return llm_service.generate_json(prompt, [page.path], PASS2_SCHEMA)
     return _call_gemini_json(api_key, model, prompt, [page.path], PASS2_SCHEMA)
 
 
@@ -688,6 +716,7 @@ def run_pass3_refine(
     *,
     iter_idx: int = 1,
     on_progress: Callable[[str], None] | None = None,
+    llm_service: LLMService | None = None,
 ) -> dict[str, Any]:
     seg_dur = max(0.0, float(seg.out_sec) - float(seg.in_sec))
     if on_progress:
@@ -703,6 +732,8 @@ def run_pass3_refine(
         note=seg.note,
         keyframes_json=json.dumps(cur_kfs),
     )
+    if llm_service is not None:
+        return llm_service.generate_json(prompt, [preview_page.path], PASS3_SCHEMA)
     return _call_gemini_json(api_key, model, prompt, [preview_page.path], PASS3_SCHEMA)
 
 
@@ -711,9 +742,10 @@ def refine_edl_pass3(
     edl: EDLDocument,
     work_dir: str | Path,
     *,
-    api_key: str,
+    api_key: str = "",
     model: str = DEFAULT_GEMINI_MODEL,
     max_iters: int = 1,
+    llm_service: LLMService | None = None,
     num_samples: int = 4,
     on_progress: Callable[[str], None] | None = None,
     on_preview_frame: Callable[[PreviewSample], None] | None = None,
@@ -758,7 +790,7 @@ def refine_edl_pass3(
                     on_preview_frame=on_preview_frame,
                 )
                 before_kfs = [k.to_dict() for k in seg.keyframes]
-                res = run_pass3_refine(api_key, model, seg, page, iter_idx=iter_idx, on_progress=on_progress)
+                res = run_pass3_refine(api_key, model, seg, page, iter_idx=iter_idx, on_progress=on_progress, llm_service=llm_service)
                 status = str(res.get("status") or "ok").strip().lower()
                 issue = str(res.get("issue") or "").strip()
                 raw_kfs = res.get("keyframes") or []
@@ -902,7 +934,10 @@ def generate_edl_2pass(
     work_dir: str | Path,
     *,
     api_key: str | None = None,
-    model: str = DEFAULT_GEMINI_MODEL,
+    model: str | None = None,
+    provider: str | None = None,
+    ollama_base_url: str | None = None,
+    llm_service: LLMService | None = None,
     max_segments: int | None = None,
     pass1_rows_per_page: int = 5,
     pass2_samples_per_segment: int = 3,
@@ -917,7 +952,24 @@ def generate_edl_2pass(
     on_pass3_result: Callable[[str, str, str], None] | None = None,
 ) -> tuple[EDLDocument, dict[str, Any]]:
     """Run Pass 1 (story/cuts) + Pass 2 (per-segment keyframe reframe) + optional Pass 3 refinement loop."""
-    key = api_key or load_gemini_key()
+    service = llm_service or create_llm_service(
+        provider,
+        model=model,
+        api_key=api_key,
+        ollama_base_url=ollama_base_url,
+    )
+    refine_service = (
+        create_llm_service(
+            service.provider,
+            model=refine_model,
+            api_key=api_key,
+            ollama_base_url=ollama_base_url,
+        )
+        if (refine_model and refine_model != service.model)
+        else service
+    )
+    effective_model = service.model
+    key = api_key or ""
     work = Path(work_dir)
     src = Path(source_path)
     clip_id = str(contact_card.get("clip_id") or src.stem)
@@ -940,11 +992,12 @@ def generate_edl_2pass(
         effective_max_segments = min(speech_event_count, max(0, int(max_segments)))
     p1_res = run_pass1_segments(
         key,
-        model,
+        effective_model,
         contact_card,
         p1_pages,
         max_segments=effective_max_segments,
         on_progress=on_progress,
+        llm_service=service,
     )
     pass1_edl = validate_and_to_edl(src, contact_card, p1_res, {})
     if on_pass1_complete:
@@ -974,7 +1027,7 @@ def generate_edl_2pass(
                     num_samples=pass2_samples_per_segment,
                 )
                 p2_pages.append(page)
-                p2_results[seg_id] = run_pass2_reframe(key, model, seg_spec, page, on_progress=on_progress)
+                p2_results[seg_id] = run_pass2_reframe(key, effective_model, seg_spec, page, on_progress=on_progress, llm_service=service)
                 updated_edl = validate_and_to_edl(src, contact_card, p1_res, p2_results)
                 if on_edl_update:
                     on_edl_update(deepcopy(updated_edl))
@@ -1001,8 +1054,9 @@ def generate_edl_2pass(
         edl,
         work,
         api_key=key,
-        model=refine_model or model,
+        model=refine_service.model,
         max_iters=refine_iters,
+        llm_service=refine_service,
         num_samples=refine_samples,
         on_progress=on_progress,
         on_preview_frame=on_preview_frame,
@@ -1010,8 +1064,9 @@ def generate_edl_2pass(
         on_edl_update=on_edl_update,
     )
     meta = {
-        "model": model,
-        "refine_model": refine_model or model,
+        "provider": service.provider,
+        "model": effective_model,
+        "refine_model": refine_service.model,
         "pass1_pages": [{"path": str(p.path), "bytes": p.size_bytes, "rows": len(p.labels)} for p in p1_pages],
         "pass2_pages": [{"path": str(p.path), "bytes": p.size_bytes, "rows": len(p.labels)} for p in p2_pages],
         "pass3_trace": p3_trace,
@@ -1029,7 +1084,9 @@ def _main() -> int:
     parser.add_argument("contact_json", help="Path to contact sheet JSON (schema v1 or v2)")
     parser.add_argument("--work-dir", default=r"D:\Programs\osv_llm_edl_tmp", help="Temp folder on D: for composite JPEG pages")
     parser.add_argument("--out", default="", help="Output EDL JSON path")
-    parser.add_argument("--model", default=DEFAULT_GEMINI_MODEL, help="Gemini model name")
+    parser.add_argument("--provider", choices=("gemini", "ollama"), default=DEFAULT_LLM_PROVIDER, help="LLM backend provider")
+    parser.add_argument("--ollama-url", default=DEFAULT_OLLAMA_BASE_URL, help="Ollama server base URL")
+    parser.add_argument("--model", default="", help="Model name (defaults to GEMINI_MODEL or OLLAMA_MODEL for the selected provider)")
     parser.add_argument("--max-segments", type=int, default=None, help="Optional Pass 1 cap; default is the number of non-silence Contact Sheet events")
     parser.add_argument("--refine-iters", type=int, default=1, help="Max Pass 3 preview_reframe refinement iterations (0 to disable)")
     parser.add_argument("--refine-model", default="", help="Optional override Gemini model for Pass 3 refinement")
@@ -1038,7 +1095,14 @@ def _main() -> int:
     args = parser.parse_args()
 
     card = json.loads(Path(args.contact_json).read_text(encoding="utf-8"))
-    api_key = load_gemini_key(args.env)
+    selected_model = args.model or default_model_for_provider(args.provider)
+    service = create_llm_service(
+        args.provider,
+        model=selected_model,
+        env_path=args.env,
+        ollama_base_url=args.ollama_url,
+    )
+    api_key = ""
 
     if args.refine_existing:
         from edl_model import load_edl
@@ -1054,13 +1118,19 @@ def _main() -> int:
             if not s.source_path:
                 raw_src = raw_by_id.get(s.id, {}).get("source_path")
                 s.source_path = str(raw_src or Path(args.source))
+        refine_svc = (
+            create_llm_service(args.provider, model=args.refine_model, env_path=args.env, ollama_base_url=args.ollama_url)
+            if args.refine_model
+            else service
+        )
         p3_trace = refine_edl_pass3(
             args.source,
             edl,
             args.work_dir,
             api_key=api_key,
-            model=args.refine_model or args.model,
+            model=refine_svc.model,
             max_iters=max(1, args.refine_iters),
+            llm_service=refine_svc,
             on_progress=lambda m: print(m, flush=True),
         )
         meta = {
@@ -1073,8 +1143,10 @@ def _main() -> int:
             args.source,
             card,
             args.work_dir,
-            api_key=api_key,
-            model=args.model,
+            model=selected_model,
+            provider=args.provider,
+            ollama_base_url=args.ollama_url,
+            llm_service=service,
             max_segments=args.max_segments,
             refine_iters=args.refine_iters,
             refine_model=args.refine_model or None,

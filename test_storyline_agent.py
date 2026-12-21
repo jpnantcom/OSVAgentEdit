@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from PIL import Image
 
@@ -139,30 +139,29 @@ class StorylineAgentTests(unittest.TestCase):
             sources_25 = [_make_source(f"s{i}", f"clip_{i:02d}", time_s=f"09:{i:02d}:00") for i in range(1, 26)]
 
             with patch.object(storyline_agent, "build_storyline_pages", return_value=[fake_page]):
-                with patch.object(
-                    storyline_agent,
-                    "_call_gemini_json",
-                    return_value={
-                        "story_arc": "Single arc",
-                        "selected_clips": [
-                            {
-                                "clip_ref": "C01",
-                                "story_role": "hook",
-                                "story_score": 8,
-                                "visual_summary": "Opening",
-                                "reason": "Best start",
-                            }
-                        ],
-                        "excluded_clips": [],
-                    },
-                ) as mock_llm:
-                    plan, drafts, meta = storyline_agent.build_storyline(
-                        sources_24, tmp_path / "w1", api_key="dummy-key"
-                    )
-                    self.assertEqual(meta["mode"], "single_pass")
-                    self.assertEqual(mock_llm.call_count, 1)
-                    self.assertEqual(len(drafts), 1)
-                    self.assertEqual(len(plan["excluded_clips"]), 23)
+                fake_svc = MagicMock()
+                fake_svc.provider = "gemini"
+                fake_svc.model = "mock-model"
+                fake_svc.generate_json.return_value = {
+                    "story_arc": "Single arc",
+                    "selected_clips": [
+                        {
+                            "clip_ref": "C01",
+                            "story_role": "hook",
+                            "story_score": 8,
+                            "visual_summary": "Opening",
+                            "reason": "Best start",
+                        }
+                    ],
+                    "excluded_clips": [],
+                }
+                plan, drafts, meta = storyline_agent.build_storyline(
+                    sources_24, tmp_path / "w1", llm_service=fake_svc
+                )
+                self.assertEqual(meta["mode"], "single_pass")
+                self.assertEqual(fake_svc.generate_json.call_count, 1)
+                self.assertEqual(len(drafts), 1)
+                self.assertEqual(len(plan["excluded_clips"]), 23)
 
             call_responses = [
                 {"clips": [{"clip_ref": f"C{i:02d}", "keep_candidate": True, "story_score": 7, "suggested_role": "b_roll", "visual_summary": "ok", "reason": "ok"} for i in range(1, 13)]},
@@ -182,15 +181,19 @@ class StorylineAgentTests(unittest.TestCase):
                     "excluded_clips": [],
                 },
             ]
+            fake_svc2 = MagicMock()
+            fake_svc2.provider = "ollama"
+            fake_svc2.model = "gemma3:12b"
+            fake_svc2.generate_json.side_effect = call_responses
             with patch.object(storyline_agent, "build_storyline_pages", return_value=[fake_page]):
-                with patch.object(storyline_agent, "_call_gemini_json", side_effect=call_responses) as mock_llm:
-                    plan, drafts, meta = storyline_agent.build_storyline(
-                        sources_25, tmp_path / "w2", api_key="dummy-key"
-                    )
-                    self.assertEqual(meta["mode"], "map_reduce")
-                    self.assertEqual(mock_llm.call_count, 4)
-                    self.assertEqual(len(drafts), 1)
-                    self.assertEqual(len(plan["excluded_clips"]), 24)
+                plan, drafts, meta = storyline_agent.build_storyline(
+                    sources_25, tmp_path / "w2", llm_service=fake_svc2
+                )
+                self.assertEqual(meta["mode"], "map_reduce")
+                self.assertEqual(meta["provider"], "ollama")
+                self.assertEqual(fake_svc2.generate_json.call_count, 4)
+                self.assertEqual(len(drafts), 1)
+                self.assertEqual(len(plan["excluded_clips"]), 24)
 
     def test_duckdb_round_trip_preserves_storyline_draft_and_plan(self) -> None:
         s1 = _make_source("s1", "CAM_001")
