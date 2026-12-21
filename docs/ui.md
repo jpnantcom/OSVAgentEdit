@@ -13,15 +13,11 @@ Project callbacks return control to `OSVAgentEditApp`; the view does not directl
 
 ## Workspace Geometry (`OSVAgentEditApp._build_workspace_ui`)
 
-Top region is a horizontally divided pane with three zones; the bottom region is a vertically divided timeline.
+The top appbar holds **← Home**, project title/meta, status, **Open Folder…**, and **Save**. Below the header, `_main_hpane` divides the workspace horizontally into two columns:
+- **Left (30% initial width):** **Storyline** (`sb_panel`, sized via `sash_place(0, int(width * 0.30), 0)` on first `<Configure>`).
+- **Right (70%):** `right_vpane` divides vertically into **Preview** (`center_panel`, top) and **Timeline** (`tl_panel`, bottom).
 
-### Sources — left
-
-- Recursive source-folder selector and Re-analyze action.
-- Two-column scrollable `SourceCard` grid with thumbnail, file/capture label, duration, and status badge.
-- Supported extensions are `.osv`, `.mp4`, `.mov`, `.m4v`, `.mkv`, and `.avi`; `.lrf` files are proxies, not source cards.
-- Selecting a source selects its card, returns the center to Preview, and opens that source’s Contact Sheet in the right Storyboard panel. Clicking the currently selected source card again unselects it and returns the right panel to the Storyline view.
-- The UI blocks source selection and timeline/storyboard editing during queued analysis.
+The former left-side Sources grid panel has been removed from the UI (`_src_canvas`, `_src_inner`, `_analysis_progress`, and `_reanalyze_btn` are `None`; status/count `StringVar`s remain headless and all callers guard widget access).
 
 ### Preview — center
 

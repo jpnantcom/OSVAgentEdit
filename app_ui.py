@@ -336,7 +336,7 @@ class OSVAgentEditApp:
         self._show_workspace_view()
 
     # ==================================================================
-    # Main 4-Zone Workspace: Sources | Preview | Storyboard / Timeline
+    # Main 3-Zone Workspace: Storyline (30%) | (Preview / Timeline)
     # ==================================================================
     def _build_workspace_ui(self) -> None:
         view = self._workspace_view
@@ -356,138 +356,35 @@ class OSVAgentEditApp:
         tk.Label(appbar, textvariable=self._proj_meta_var, bg=M3["surface_container"], fg=M3["on_surface_muted"], font=FONTS["caption"]).pack(side=tk.LEFT, padx=(12, 0))
 
         MaterialButton(appbar, text="Save", variant="filled", height=30, padx=16, bg=M3["surface_container"], command=self._save_project).pack(side=tk.RIGHT, padx=(8, 0))
+        self._select_folder_btn = MaterialButton(appbar, text="Open Folder…", variant="tonal", height=30, padx=12, bg=M3["surface_container"], command=self._select_working_folder_dialog)
+        self._select_folder_btn.pack(side=tk.RIGHT, padx=(8, 0))
 
         self._global_status_var = tk.StringVar(value="")
         tk.Label(appbar, textvariable=self._global_status_var, bg=M3["surface_container"], fg=M3["on_surface_muted"], font=FONTS["caption"]).pack(side=tk.RIGHT, padx=(0, 10))
 
         make_hairline(view, "h").pack(side=tk.TOP, fill=tk.X)
 
-        main_vpane = tk.PanedWindow(view, orient=tk.VERTICAL, bg=M3["bg"], sashwidth=5, sashrelief=tk.FLAT, bd=0)
-        main_vpane.pack(fill=tk.BOTH, expand=True, padx=6, pady=6)
-
-        top_hpane = tk.PanedWindow(main_vpane, orient=tk.HORIZONTAL, bg=M3["bg"], sashwidth=5, sashrelief=tk.FLAT, bd=0)
-        main_vpane.add(top_hpane, minsize=360, stretch="always")
-
-        # --- LEFT: SOURCES ---
-        src_panel = tk.Frame(top_hpane, bg=M3["surface_container"], highlightthickness=1, highlightbackground=M3["outline_variant"])
-        top_hpane.add(src_panel, minsize=360, width=400)
-
-        src_hdr = tk.Frame(src_panel, bg=M3["surface_container"], padx=14, pady=10)
-        src_hdr.pack(fill=tk.X)
-        tk.Label(src_hdr, text="SOURCES", bg=M3["surface_container"], fg=M3["primary"], font=FONTS["label"]).pack(side=tk.LEFT)
+        # Headless state vars (Sources panel removed from UI)
         self._src_count_var = tk.StringVar(value="0 clips")
-        tk.Label(src_hdr, textvariable=self._src_count_var, bg=M3["surface_container"], fg=M3["on_surface_muted"], font=FONTS["caption"]).pack(side=tk.RIGHT)
-
-        folder_box = tk.Frame(src_panel, bg=M3["surface_container"], padx=14)
-        folder_box.pack(fill=tk.X, pady=(0, 8))
-        self._select_folder_btn = MaterialButton(folder_box, text="Select Working Folder…", variant="tonal", height=34, padx=14, bg=M3["surface_container"], command=self._select_working_folder_dialog)
-        self._select_folder_btn.pack(side=tk.LEFT)
-        self._reanalyze_btn = MaterialButton(folder_box, text="Re-analyze", variant="text", height=34, padx=10, bg=M3["surface_container"], command=self._reanalyze_selected_source)
-        self._reanalyze_btn.pack(side=tk.RIGHT)
-
         self._working_folder_var = tk.StringVar(value="No folder selected")
-        tk.Label(src_panel, textvariable=self._working_folder_var, bg=M3["surface_container"], fg=M3["on_surface_dim"], font=FONTS["mono_sm"], anchor=tk.W, padx=14, wraplength=360, justify=tk.LEFT).pack(fill=tk.X, pady=(0, 6))
-
-        bar_frame = tk.Frame(src_panel, bg=M3["surface_container"], padx=14)
-        bar_frame.pack(fill=tk.X, pady=(0, 6))
-        self._analysis_progress = MaterialProgressBar(bar_frame, height=4, bg=M3["surface_container"])
-        self._analysis_progress.pack(fill=tk.X)
         self._analysis_summary_var = tk.StringVar(value="")
-        tk.Label(bar_frame, textvariable=self._analysis_summary_var, bg=M3["surface_container"], fg=M3["on_surface_muted"], font=FONTS["caption"], anchor=tk.W).pack(fill=tk.X, pady=(4, 0))
+        self._reanalyze_btn = None
+        self._analysis_progress = None
+        self._src_canvas = None
+        self._src_inner = None
 
-        make_hairline(src_panel, "h").pack(fill=tk.X)
+        self._main_hpane = tk.PanedWindow(view, orient=tk.HORIZONTAL, bg=M3["bg"], sashwidth=5, sashrelief=tk.FLAT, bd=0)
+        self._main_hpane.pack(fill=tk.BOTH, expand=True, padx=6, pady=6)
+        self._main_hpane_sized = False
 
-        grid_host = tk.Frame(src_panel, bg=M3["surface"])
-        grid_host.pack(fill=tk.BOTH, expand=True)
-        self._src_canvas = tk.Canvas(grid_host, bg=M3["surface"], highlightthickness=0, bd=0)
-        src_vsb = ttk.Scrollbar(grid_host, orient=tk.VERTICAL, style="M3.Vertical.TScrollbar", command=self._src_canvas.yview)
-        self._src_canvas.configure(yscrollcommand=src_vsb.set)
-        self._src_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        src_vsb.pack(side=tk.RIGHT, fill=tk.Y)
-
-        self._src_inner = tk.Frame(self._src_canvas, bg=M3["surface"], padx=10, pady=10)
-        self._src_win_id = self._src_canvas.create_window((0, 0), window=self._src_inner, anchor=tk.NW)
-        self._src_inner.bind("<Configure>", lambda _e: self._src_canvas.configure(scrollregion=self._src_canvas.bbox("all")))
-        self._src_canvas.bind("<Configure>", lambda e: self._src_canvas.itemconfigure(self._src_win_id, width=max(200, int(e.width))))
-        self._src_canvas.bind("<Enter>", lambda _e: self._set_sources_hover(True))
-        self._src_canvas.bind("<Leave>", lambda _e: self._set_sources_hover(False))
-        self._src_inner.bind("<Enter>", lambda _e: self._set_sources_hover(True))
-        self._src_inner.bind("<Leave>", lambda _e: self._set_sources_hover(False))
-        self._src_canvas.bind_all("<MouseWheel>", self._on_sources_mousewheel, add="+")
-
-        # --- CENTER: PREVIEW ---
-        center_panel = tk.Frame(top_hpane, bg=M3["surface_container"], highlightthickness=1, highlightbackground=M3["outline_variant"])
-        top_hpane.add(center_panel, minsize=460, stretch="always")
-
-        center_hdr = tk.Frame(center_panel, bg=M3["surface_container"], padx=12)
-        center_hdr.pack(fill=tk.X)
-        tk.Label(center_hdr, text="PREVIEW", bg=M3["surface_container"], fg=M3["primary"], font=FONTS["label"]).pack(side=tk.LEFT)
-        self.render_status_var = tk.StringVar(value="Idle")
-        tk.Label(center_hdr, textvariable=self.render_status_var, bg=M3["surface_container"], fg=M3["on_surface_muted"], font=FONTS["caption"]).pack(side=tk.RIGHT, pady=8)
-
-        make_hairline(center_panel, "h").pack(fill=tk.X)
-
-        self._center_stack = tk.Frame(center_panel, bg=M3["surface"])
-        self._center_stack.pack(fill=tk.BOTH, expand=True)
-
-        self._preview_pane = tk.Frame(self._center_stack, bg=M3["surface"], padx=12, pady=12)
-        self._preview_pane.pack(fill=tk.BOTH, expand=True)
-
-        self.preview_canvas = tk.Canvas(self._preview_pane, bg=M3["scrim"], highlightthickness=1, highlightbackground=M3["outline_variant"])
-        self.preview_canvas.pack(fill=tk.BOTH, expand=True)
-        self.preview_canvas.bind("<Configure>", lambda _e: self._redraw_preview_canvas())
-
-        ctrl = tk.Frame(self._preview_pane, bg=M3["surface"], pady=10)
-        ctrl.pack(fill=tk.X)
-        self.yaw_var = tk.DoubleVar(value=180.0)
-        self.pitch_var = tk.DoubleVar(value=0.0)
-        self.fov_var = tk.DoubleVar(value=115.0)
-        self.stab_var = tk.StringVar(value="horizon")
-        self.size_var = tk.StringVar(value="640x360")
-        self.use_proxy_var = tk.BooleanVar(value=False)
-
-        self._add_slider(ctrl, "Yaw", self.yaw_var, -180, 180, 0)
-        self._add_slider(ctrl, "Pitch", self.pitch_var, -90, 90, 1)
-        self._add_slider(ctrl, "FOV", self.fov_var, 50, 140, 2)
-
-        stab_col = tk.Frame(ctrl, bg=M3["surface"])
-        stab_col.grid(row=0, column=3, sticky="ew", padx=(10, 0))
-        tk.Label(stab_col, text="STAB", bg=M3["surface"], fg=M3["on_surface_dim"], font=("Segoe UI", 7, "bold")).pack(anchor=tk.W)
-        stab_cb = ttk.Combobox(stab_col, textvariable=self.stab_var, values=("off", "horizon", "full", "smooth", "smooth-horizon"), width=11, state="readonly", style="M3.TCombobox")
-        stab_cb.pack(anchor=tk.W, pady=(4, 0))
-        stab_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_reframe_changed())
-
-        kf_col = tk.Frame(ctrl, bg=M3["surface"])
-        kf_col.grid(row=0, column=4, sticky="ew", padx=(10, 0))
-        self.kf_status_var = tk.StringVar(value="KF: Static")
-        tk.Label(kf_col, textvariable=self.kf_status_var, bg=M3["surface"], fg=M3["on_surface_dim"], font=("Segoe UI", 7, "bold")).pack(anchor=tk.W)
-        kf_btns = tk.Frame(kf_col, bg=M3["surface"])
-        kf_btns.pack(anchor=tk.W, pady=(3, 0))
-        MaterialButton(kf_btns, text="+ KF", variant="tonal", height=26, padx=10, bg=M3["surface"], command=self._add_or_update_keyframe).pack(side=tk.LEFT, padx=(0, 4))
-        MaterialButton(kf_btns, text="- KF", variant="outlined", height=26, padx=10, bg=M3["surface"], command=self._remove_keyframe).pack(side=tk.LEFT)
-        for c in range(3):
-            ctrl.columnconfigure(c, weight=1)
-
-        playback_bar = tk.Frame(self._preview_pane, bg=M3["surface"], pady=4)
-        playback_bar.pack(fill=tk.X)
-        playback_btns = tk.Frame(playback_bar, bg=M3["surface"])
-        playback_btns.pack(side=tk.LEFT)
-        self._prev_btn = MaterialButton(playback_btns, text="⏮ Prev", variant="tonal", height=30, padx=12, radius=8, bg=M3["surface"], command=self._playback_prev)
-        self._prev_btn.pack(side=tk.LEFT, padx=(0, 6))
-        self._play_pause_btn = MaterialButton(playback_btns, text="▶ Play", variant="filled", height=30, padx=16, radius=8, bg=M3["surface"], command=self._toggle_playback)
-        self._play_pause_btn.pack(side=tk.LEFT, padx=(0, 6))
-        self._next_btn = MaterialButton(playback_btns, text="Next ⏭", variant="tonal", height=30, padx=12, radius=8, bg=M3["surface"], command=self._playback_next)
-        self._next_btn.pack(side=tk.LEFT)
-        self._playback_status_var = tk.StringVar(value="")
-        tk.Label(playback_bar, textvariable=self._playback_status_var, bg=M3["surface"], fg=M3["on_surface_muted"], font=FONTS["mono_sm"]).pack(side=tk.RIGHT)
-
-        # --- RIGHT: STORYBOARD ---
-        sb_panel = tk.Frame(top_hpane, bg=M3["surface_container"], highlightthickness=1, highlightbackground=M3["outline_variant"])
-        top_hpane.add(sb_panel, minsize=290, width=330)
+        # --- LEFT (30%): STORYLINE ---
+        init_storyline_w = max(320, int(self.root.winfo_screenwidth() * 0.30))
+        sb_panel = tk.Frame(self._main_hpane, bg=M3["surface_container"], highlightthickness=1, highlightbackground=M3["outline_variant"])
+        self._main_hpane.add(sb_panel, minsize=280, width=init_storyline_w)
 
         sb_hdr = tk.Frame(sb_panel, bg=M3["surface_container"], padx=14, pady=10)
         sb_hdr.pack(fill=tk.X)
-        self._sb_title_var = tk.StringVar(value="STORYBOARD")
+        self._sb_title_var = tk.StringVar(value="STORYLINE")
         tk.Label(sb_hdr, textvariable=self._sb_title_var, bg=M3["surface_container"], fg=M3["primary"], font=FONTS["label"]).pack(side=tk.LEFT)
         self._rm_edl_btn = MaterialButton(sb_hdr, text="Remove", variant="text", height=24, padx=8, bg=M3["surface_container"], command=self._remove_selected_edl)
         self._rm_edl_btn.pack(side=tk.RIGHT)
@@ -594,9 +491,91 @@ class OSVAgentEditApp:
         )
         self._add_contact_sheet_btn.set_enabled(False)
 
-        # --- BOTTOM: STORYLINE TIMELINE ---
-        tl_panel = tk.Frame(main_vpane, bg=M3["surface_container"], highlightthickness=1, highlightbackground=M3["outline_variant"])
-        main_vpane.add(tl_panel, minsize=280, height=320)
+        # --- RIGHT (70%): PREVIEW over TIMELINE ---
+        right_vpane = tk.PanedWindow(self._main_hpane, orient=tk.VERTICAL, bg=M3["bg"], sashwidth=5, sashrelief=tk.FLAT, bd=0)
+        self._main_hpane.add(right_vpane, minsize=520, stretch="always")
+
+        def _apply_initial_storyline_width(event: tk.Event) -> None:
+            if self._main_hpane_sized or event.width < 400:
+                return
+            self._main_hpane_sized = True
+            target_w = max(280, int(event.width * 0.30))
+            try:
+                self._main_hpane.sash_place(0, target_w, 0)
+            except tk.TclError:
+                pass
+
+        self._main_hpane.bind("<Configure>", _apply_initial_storyline_width, add="+")
+
+        # --- RIGHT TOP: PREVIEW ---
+        center_panel = tk.Frame(right_vpane, bg=M3["surface_container"], highlightthickness=1, highlightbackground=M3["outline_variant"])
+        right_vpane.add(center_panel, minsize=320, stretch="always")
+
+        center_hdr = tk.Frame(center_panel, bg=M3["surface_container"], padx=12)
+        center_hdr.pack(fill=tk.X)
+        tk.Label(center_hdr, text="PREVIEW", bg=M3["surface_container"], fg=M3["primary"], font=FONTS["label"]).pack(side=tk.LEFT)
+        self.render_status_var = tk.StringVar(value="Idle")
+        tk.Label(center_hdr, textvariable=self.render_status_var, bg=M3["surface_container"], fg=M3["on_surface_muted"], font=FONTS["caption"]).pack(side=tk.RIGHT, pady=8)
+
+        make_hairline(center_panel, "h").pack(fill=tk.X)
+
+        self._center_stack = tk.Frame(center_panel, bg=M3["surface"])
+        self._center_stack.pack(fill=tk.BOTH, expand=True)
+
+        self._preview_pane = tk.Frame(self._center_stack, bg=M3["surface"], padx=12, pady=12)
+        self._preview_pane.pack(fill=tk.BOTH, expand=True)
+
+        self.preview_canvas = tk.Canvas(self._preview_pane, bg=M3["scrim"], highlightthickness=1, highlightbackground=M3["outline_variant"])
+        self.preview_canvas.pack(fill=tk.BOTH, expand=True)
+        self.preview_canvas.bind("<Configure>", lambda _e: self._redraw_preview_canvas())
+
+        ctrl = tk.Frame(self._preview_pane, bg=M3["surface"], pady=10)
+        ctrl.pack(fill=tk.X)
+        self.yaw_var = tk.DoubleVar(value=180.0)
+        self.pitch_var = tk.DoubleVar(value=0.0)
+        self.fov_var = tk.DoubleVar(value=115.0)
+        self.stab_var = tk.StringVar(value="horizon")
+        self.size_var = tk.StringVar(value="640x360")
+        self.use_proxy_var = tk.BooleanVar(value=False)
+
+        self._add_slider(ctrl, "Yaw", self.yaw_var, -180, 180, 0)
+        self._add_slider(ctrl, "Pitch", self.pitch_var, -90, 90, 1)
+        self._add_slider(ctrl, "FOV", self.fov_var, 50, 140, 2)
+
+        stab_col = tk.Frame(ctrl, bg=M3["surface"])
+        stab_col.grid(row=0, column=3, sticky="ew", padx=(10, 0))
+        tk.Label(stab_col, text="STAB", bg=M3["surface"], fg=M3["on_surface_dim"], font=("Segoe UI", 7, "bold")).pack(anchor=tk.W)
+        stab_cb = ttk.Combobox(stab_col, textvariable=self.stab_var, values=("off", "horizon", "full", "smooth", "smooth-horizon"), width=11, state="readonly", style="M3.TCombobox")
+        stab_cb.pack(anchor=tk.W, pady=(4, 0))
+        stab_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_reframe_changed())
+
+        kf_col = tk.Frame(ctrl, bg=M3["surface"])
+        kf_col.grid(row=0, column=4, sticky="ew", padx=(10, 0))
+        self.kf_status_var = tk.StringVar(value="KF: Static")
+        tk.Label(kf_col, textvariable=self.kf_status_var, bg=M3["surface"], fg=M3["on_surface_dim"], font=("Segoe UI", 7, "bold")).pack(anchor=tk.W)
+        kf_btns = tk.Frame(kf_col, bg=M3["surface"])
+        kf_btns.pack(anchor=tk.W, pady=(3, 0))
+        MaterialButton(kf_btns, text="+ KF", variant="tonal", height=26, padx=10, bg=M3["surface"], command=self._add_or_update_keyframe).pack(side=tk.LEFT, padx=(0, 4))
+        MaterialButton(kf_btns, text="- KF", variant="outlined", height=26, padx=10, bg=M3["surface"], command=self._remove_keyframe).pack(side=tk.LEFT)
+        for c in range(3):
+            ctrl.columnconfigure(c, weight=1)
+
+        playback_bar = tk.Frame(self._preview_pane, bg=M3["surface"], pady=4)
+        playback_bar.pack(fill=tk.X)
+        playback_btns = tk.Frame(playback_bar, bg=M3["surface"])
+        playback_btns.pack(side=tk.LEFT)
+        self._prev_btn = MaterialButton(playback_btns, text="⏮ Prev", variant="tonal", height=30, padx=12, radius=8, bg=M3["surface"], command=self._playback_prev)
+        self._prev_btn.pack(side=tk.LEFT, padx=(0, 6))
+        self._play_pause_btn = MaterialButton(playback_btns, text="▶ Play", variant="filled", height=30, padx=16, radius=8, bg=M3["surface"], command=self._toggle_playback)
+        self._play_pause_btn.pack(side=tk.LEFT, padx=(0, 6))
+        self._next_btn = MaterialButton(playback_btns, text="Next ⏭", variant="tonal", height=30, padx=12, radius=8, bg=M3["surface"], command=self._playback_next)
+        self._next_btn.pack(side=tk.LEFT)
+        self._playback_status_var = tk.StringVar(value="")
+        tk.Label(playback_bar, textvariable=self._playback_status_var, bg=M3["surface"], fg=M3["on_surface_muted"], font=FONTS["mono_sm"]).pack(side=tk.RIGHT)
+
+        # --- RIGHT BOTTOM: STORYLINE TIMELINE ---
+        tl_panel = tk.Frame(right_vpane, bg=M3["surface_container"], highlightthickness=1, highlightbackground=M3["outline_variant"])
+        right_vpane.add(tl_panel, minsize=280, height=320)
 
         transport = tk.Frame(tl_panel, bg=M3["surface_container"], padx=14, pady=8)
         transport.pack(fill=tk.X)
@@ -646,7 +625,7 @@ class OSVAgentEditApp:
         self._sources_hovering = active
 
     def _on_sources_mousewheel(self, event: tk.Event) -> None:
-        if self._sources_hovering and self._src_canvas.winfo_ismapped() and getattr(event, "delta", 0):
+        if self._src_canvas is not None and self._sources_hovering and self._src_canvas.winfo_ismapped() and getattr(event, "delta", 0):
             self._src_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
 
     # ==================================================================
@@ -760,7 +739,8 @@ class OSVAgentEditApp:
             self._start_analysis_queue(pending)
         elif self.project.sources:
             self._analysis_summary_var.set("All sources analyzed & saved to DuckDB.")
-            self._analysis_progress.set_progress(1.0, M3["success"])
+            if self._analysis_progress is not None:
+                self._analysis_progress.set_progress(1.0, M3["success"])
 
     def _save_project(self) -> None:
         target = self.project.path
@@ -793,8 +773,10 @@ class OSVAgentEditApp:
 
     def _set_blocked(self, blocked: bool) -> None:
         self._analyzing_sources = blocked
-        self._select_folder_btn.set_enabled(not blocked)
-        self._reanalyze_btn.set_enabled(not blocked)
+        if self._select_folder_btn is not None:
+            self._select_folder_btn.set_enabled(not blocked)
+        if self._reanalyze_btn is not None:
+            self._reanalyze_btn.set_enabled(not blocked)
         self._rm_edl_btn.set_enabled(not blocked and not self._llm_edl_running and not self._storyline_running)
         if blocked:
             self._sb_content.pack_forget()
@@ -855,10 +837,15 @@ class OSVAgentEditApp:
         else:
             self._global_status_var.set(f"All {len(discovered)} clip(s) already analyzed.")
             self._analysis_summary_var.set("All sources ready.")
-            self._analysis_progress.set_progress(1.0, M3["success"])
+            if self._analysis_progress is not None:
+                self._analysis_progress.set_progress(1.0, M3["success"])
             self._load_existing_thumbnails_async()
 
     def _rebuild_sources_grid(self) -> None:
+        if self._src_inner is None:
+            n = len(self.project.sources)
+            self._src_count_var.set(f"{n} clip" if n == 1 else f"{n} clips")
+            return
         for child in self._src_inner.winfo_children():
             child.destroy()
         self._source_cards.clear()
@@ -982,7 +969,8 @@ class OSVAgentEditApp:
         self._analysis_total = len(indices)
         self._analysis_done = 0
         self._analysis_step_msg = "Starting…"
-        self._analysis_progress.set_progress(0.0, M3["primary"])
+        if self._analysis_progress is not None:
+            self._analysis_progress.set_progress(0.0, M3["primary"])
         self._analysis_summary_var.set(f"Analyzing 0 / {self._analysis_total} clips…")
         for i in indices:
             if 0 <= i < len(self.project.sources):
@@ -1071,7 +1059,8 @@ class OSVAgentEditApp:
 
     def _on_clip_analysis_finished(self, idx: int, pos: int) -> None:
         self._analysis_done = pos
-        self._analysis_progress.set_progress(pos / max(1, self._analysis_total), M3["primary"])
+        if self._analysis_progress is not None:
+            self._analysis_progress.set_progress(pos / max(1, self._analysis_total), M3["primary"])
         if 0 <= idx < len(self.project.sources) and idx in self._source_cards:
             self._source_cards[idx].update_state(self.project.sources[idx], selected=(idx == self.selected_src_idx))
         self._update_project_header()
@@ -1081,7 +1070,8 @@ class OSVAgentEditApp:
     def _on_analysis_all_complete(self) -> None:
         self._analysis_current_path = ""
         self._analysis_step_msg = ""
-        self._analysis_progress.set_progress(1.0, M3["success"])
+        if self._analysis_progress is not None:
+            self._analysis_progress.set_progress(1.0, M3["success"])
         n_err = sum(1 for s in self.project.sources if s.status == "error")
         self._analysis_summary_var.set(f"Done · {self._analysis_done} processed ({n_err} error(s))." if n_err else f"All {len(self.project.sources)} clip(s) analyzed & saved to DuckDB.")
         self.render_status_var.set("Ready")
