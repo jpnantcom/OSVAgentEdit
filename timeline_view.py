@@ -229,6 +229,8 @@ class DualTrackTimeline(tk.Frame):
             raw_doc = doc.raw if isinstance(doc.raw, dict) else {}
             sl_meta = raw_doc.get("storyline") if isinstance(raw_doc.get("storyline"), dict) else {}
             is_draft = doc.schema_kind == "storyline_clip" and not doc.segments
+            is_group_judging = doc.schema_kind == "storyline_group_edl" and str(raw_doc.get("status") or "") == "judging"
+            is_group_error = doc.schema_kind == "storyline_group_edl" and str(raw_doc.get("status") or "") == "error"
             sl_status = str(sl_meta.get("status") or "pending_edl") if is_draft else ""
             if is_draft:
                 if sl_status == "generating_edl":
@@ -237,6 +239,10 @@ class DualTrackTimeline(tk.Frame):
                     color = M3["error"]
                 else:
                     color = M3["primary"]
+            elif is_group_judging:
+                color = M3["warning"]
+            elif is_group_error:
+                color = M3["error"]
 
             is_sel = edl_idx == self._selected_edl_idx
             is_dragging = self._drag_edl_moved and edl_idx == self._drag_edl_idx
@@ -281,6 +287,15 @@ class DualTrackTimeline(tk.Frame):
                     subtitle = f"{role} · EDL error"
                 else:
                     subtitle = f"{role} · Draft (~{est_dur:.0f}s)"
+            elif is_group_judging:
+                inc_n = int(raw_doc.get("included_count") or 0)
+                tot_n = int(raw_doc.get("total_judged") or 0)
+                if tot_n == 0:
+                    subtitle = "Judging sections…"
+                else:
+                    subtitle = f"{doc.total_duration_sec:.1f}s · {inc_n}/{tot_n} kept…"
+            elif is_group_error:
+                subtitle = f"{doc.total_duration_sec:.1f}s · Error"
             else:
                 subtitle = f"{doc.total_duration_sec:.1f}s · {len(doc.segments)} slice(s)"
 

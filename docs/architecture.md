@@ -25,7 +25,8 @@ The Tk main thread owns widgets and interactive project state. Analysis, thumbna
 - `EDLDocument`/`EDLSegment` own editable cut and reframe state. `project_store.py` serializes these objects.
 - `ContactSheetView` renders an already-analyzed source card and asynchronously loads visual thumbnails. It does not own the project or create EDLs.
 - `DualTrackTimeline` draws timeline geometry and reports user actions through callbacks. `OSVAgentEditApp` applies model changes and persists them.
-- `OpenOSVRenderer` owns a latest-request-wins worker and render-image cache. Its caller supplies frame/reframe parameters and consumes callbacks.
+- `OpenOSVRenderer` owns a latest-request-wins worker, render-image cache, and `_render_lock` guarding the shared `OsvClip`/`OsvVideoClip` handle. Its caller supplies frame/reframe parameters and consumes callbacks (or calls `prewarm()` / `render_sync()` synchronously during live playback).
+- `EDLPlayer` owns live EDL playback state, background audio extraction into `<project_dir>/.audioacache/`, `ffplay` subprocess lifecycle, and the audio-clock-synced render loop. It reports frames and state transitions to `OSVAgentEditApp` via callbacks marshalled with `root.after(...)`.
 
 ## Project Lifecycle
 

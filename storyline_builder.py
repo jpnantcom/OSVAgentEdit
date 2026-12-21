@@ -856,6 +856,7 @@ def build_group_edls_from_storyline(
     env_path: str | Path | None = None,
     on_progress: Callable[[str], None] | None = None,
     on_group_storyline: Callable[[str, str], None] | None = None,
+    on_section_judged: Callable[[str, EDLSegment, dict[str, Any]], None] | None = None,
 ) -> tuple[list[dict[str, Any]], list[EDLDocument]]:
     """For each storyline group: draft overall storyline, judge each contact-sheet section, and build group EDLs."""
     if not groups:
@@ -980,49 +981,49 @@ def build_group_edls_from_storyline(
                 except Exception as exc:
                     reason = f"(Judge error: {exc})"
 
-                judged_sections.append(
-                    {
-                        "clip_id": clip_id,
-                        "source_uid": src.source_uid,
-                        "section_index": s_idx,
-                        "start_sec": sec_payload["start_sec"],
-                        "end_sec": sec_payload["end_sec"],
-                        "include": include,
-                        "reason": reason,
-                        "beat": beat,
-                    }
-                )
+                judged_entry = {
+                    "clip_id": clip_id,
+                    "source_uid": src.source_uid,
+                    "section_index": s_idx,
+                    "start_sec": sec_payload["start_sec"],
+                    "end_sec": sec_payload["end_sec"],
+                    "include": include,
+                    "reason": reason,
+                    "beat": beat,
+                }
+                judged_sections.append(judged_entry)
                 seg_num = len(included_segments) + 1
                 seg_beat = beat or (
                     sec_payload["transcript"][:40] if sec_payload["transcript"] else f"{clip_id} #{s_idx}"
                 )
-                included_segments.append(
-                    EDLSegment(
-                        id=f"{group_id}_S{seg_num:02d}",
-                        clip_id=clip_id,
-                        source_path=src.file_path,
-                        beat=seg_beat,
-                        in_sec=sec_payload["start_sec"],
-                        out_sec=sec_payload["end_sec"],
-                        fps=float(card.get("fps") or 50.0),
-                        yaw=0.0,
-                        pitch=0.0,
-                        roll=0.0,
-                        fov=115.0,
-                        stab="horizon",
-                        keep_audio="original" if include else "mute",
-                        transcript_cue=sec_payload["transcript"],
-                        note=reason,
-                        is_360=is_360,
-                        keyframes=[],
-                        raw={
-                            "group_id": group_id,
-                            "section_index": s_idx,
-                            "included": include,
-                            "judge_reason": reason,
-                        },
-                    )
+                seg = EDLSegment(
+                    id=f"{group_id}_S{seg_num:02d}",
+                    clip_id=clip_id,
+                    source_path=src.file_path,
+                    beat=seg_beat,
+                    in_sec=sec_payload["start_sec"],
+                    out_sec=sec_payload["end_sec"],
+                    fps=float(card.get("fps") or 50.0),
+                    yaw=0.0,
+                    pitch=0.0,
+                    roll=0.0,
+                    fov=115.0,
+                    stab="horizon",
+                    keep_audio="original" if include else "mute",
+                    transcript_cue=sec_payload["transcript"],
+                    note=reason,
+                    is_360=is_360,
+                    keyframes=[],
+                    raw={
+                        "group_id": group_id,
+                        "section_index": s_idx,
+                        "included": include,
+                        "judge_reason": reason,
+                    },
                 )
+                included_segments.append(seg)
+                if on_section_judged:
+                    on_section_judged(group_id, seg, judged_entry)
 
         out_grp["judged_sections"] = judged_sections
         updated_groups.append(out_grp)

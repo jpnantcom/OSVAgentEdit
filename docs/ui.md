@@ -27,13 +27,15 @@ Top region is a horizontally divided pane with three zones; the bottom region is
 
 - Shows the current image/render and status under a single Preview heading. Selecting a source card opens its Contact Sheet in the right Storyboard panel; the middle panel remains on Preview.
 - Controls: yaw, pitch, FOV, stabilization, output size, proxy preference, and segment keyframe add/remove.
+- Playback bar directly below the reframe controls: **⏮ Prev**, **▶ Play / ⏸ Pause**, **Next ⏭**, and live `fps · render ms` readout. `<space>` toggles playback when focus is not in an entry/text/combobox widget. Manual seeks stop active playback; Prev/Next continue playing when active.
 - During source analysis, the current clip thumbnail is dimmed and progress text is overlaid.
 
 ### Storyline — right
 
 - The Storyline groups are the primary panel when a project opens and when returning from a source Contact Sheet. **Storyline** creates groups; **Regenerate** rebuilds them.
 - Each group card has a single-line time/location header with **Add to Timeline** aligned right, followed by the group storyline and one card per clip. Flat clips show four sampled frames at 0%, 30%, 60%, and 90% in one horizontal strip. 360 clips show four timestamp rows, each containing yaw 0°, 90°, 180°, and 270° thumbnails; analysis text follows the thumbnails.
-- The Storyline list virtualizes group cards in a scrollable Canvas: only visible cards plus one neighboring card are mounted as Tk widgets. Scroll/resize updates the visible window; thumbnail files are loaded only for mounted clip cards. Adding a group drafts and judges only that group's sections, appends one group EDL without replacing existing timeline items, and changes the action to **Added**.
+- The Storyline list virtualizes group cards in a scrollable Canvas: only visible cards plus one neighboring card are mounted as Tk widgets. Scroll/resize updates the visible window; thumbnail files are loaded only for mounted clip cards. `_render_visible_storyline_groups()` stores `_storyline_group_widgets[index]` before calling `update_idletasks()` and guards with `_storyline_group_rendering` to prevent re-entrant duplicate card creation.
+- Clicking **Add to Timeline** immediately inserts a `storyline_group_edl` placeholder card (`status: "judging"`) onto the timeline, selects it, and switches the button to **Adding…** (`adding` checked before `already_added`). As each LLM section decision returns via `on_section_judged`, the live card appends the segment, updates `<kept>/<judged>` and duration, and redraws the tree/timeline. On completion, the card is finalized in place (`status: "ready"`), or removed if empty (`status: "error"` if partial on failure).
 - Existing saved groups without current sample thumbnails refresh their frames from source media when the Storyline panel opens.
 - Clicking a source card opens its Contact Sheet with the existing full-width **Add To Timeline** per-source action and an **↑ Storyboard** return action. The contact-sheet EDL pipeline continues to show progress inline and preserves its Pass 1/2/3 preview behavior.
 

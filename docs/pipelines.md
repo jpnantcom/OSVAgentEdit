@@ -44,3 +44,13 @@ Prompt wording is loaded from the repository-root `EDL_Prompt.md` at each model 
 - Results include request ID, timing, cache/backend metadata, and errors; stale results are ignored by the app.
 - `osvpy.py` exposes `OsvClip` for 360 rendering and `OsvVideoClip` for flat frame decoding through the native library.
 - The interactive renderer uses the same native decoders as Contact Sheet frame extraction, with yaw/pitch/FOV reframing applied only to `.OSV` inputs.
+
+## Live EDL Playback Pipeline
+
+Implemented by `edl_player.py`, `osv_renderer.py`, and `app_ui.py`:
+
+1. **Audio cache (`extract_audio_aac`)**: Extracts each clip's audio once via FFmpeg (`-vn -ar 22050 -b:a 32k -ac 1 -c:a aac -movflags +faststart`) into `<project_dir>/.audioacache/<safe_stem>_<sha1_12>.m4a` (fallback: `<working_folder>/.audioacache`). Hash includes resolved path, file size, and `mtime_ns` to prevent stem collisions. Writes atomically via `.tmp.m4a` rename; sources without audio write a `.noaudio` marker.
+2. **Pre-warming**: On `EDLPlayer.play(start_sec)`, the worker cancels pending scrub renders, extracts the starting segment's audio, and calls `OpenOSVRenderer.prewarm()` (which calls `render_sync(use_cache=True)` under `_render_lock`) so the native clip handle is open before audio starts. Remaining unique clip sources pre-extract audio on a background daemon thread.
+3. **Audio-synced render loop**: `AudioPlayer` spawns `ffplay -nodisp -autoexit -loglevel quiet -ss <src_sec> -t <remaining>` (`CREATE_NO_WINDOW` on Windows) per segment when `keep_audio != "mute"`. The playback thread reads wall-clock elapsed time per iteration, resolves `(frame_idx, yaw, pitch, roll, fov)`, and calls `renderer.render_sync(use_cache=False)`. Target cadence is 25 fps (`40 ms`); if a render overruns, the next iteration jumps directly to the current clock time, dropping intermediate frames.
+4. **Main-thread frame coalescing**: `_on_playback_frame_bg()` writes into a single slot (`_latest_playback_frame`) and schedules one `root.after(0, _paint_latest_playback_frame)` callback at a time so Tk canvas redraws cannot queue-backlog behind rendering.
+5. **Debug logging**: `_debug_log()` in `app_ui.py` prints and appends timestamped `[GroupCard]`, `[AddGroupClick]`, `[GroupWorker]`, `[ApplySection]`, and `[GroupFinish]` traces to `osv_debug.log` beside `app_ui.py`.

@@ -18,14 +18,18 @@
 ## Media and AI
 
 - [`osvpy.py`](../osvpy.py) — `ctypes` wrapper for native `osvpy.dll`; `OsvClip` renders 360 views and `OsvVideoClip` decodes flat video frames.
-- [`osv_renderer.py`](../osv_renderer.py) — Asynchronous latest-wins preview renderer, in-memory render cache, DLL discovery/configuration, clip reuse.
+- [`osv_renderer.py`](../osv_renderer.py) — Asynchronous latest-wins preview renderer, in-memory render cache, DLL discovery/configuration, clip reuse. Protects native clip handles with `_render_lock` so async scrubbing and synchronous playback (`prewarm()`, `render_sync(use_cache=False)`, `cancel_pending()`) share one loaded clip handle safely.
+- [`edl_player.py`](../edl_player.py) — Live EDL playback controller (`EDLPlayer`), `AudioPlayer` (`ffplay -nodisp -autoexit`), and AAC cache helpers (`audio_cache_dir`, `audio_cache_path`, `extract_audio_aac`). Extracts mono 22,050 Hz / 32 kbps AAC `.m4a` into `<project_dir>/.audioacache/` (with `.noaudio` markers), pre-warms OSV before starting the wall/audio timer, and drops frames when render time exceeds the 25 fps budget. Provides `prev_segment_start()` / `next_segment_start()`.
 - [`llm_edl.py`](../llm_edl.py) — Shared Gemini EDL pipeline and CLI: page preparation, Pass 1 segment selection, Pass 2 360 reframing, Pass 3 preview refinement, validation/export. `app_ui.py` calls `generate_edl_2pass()` for Contact Sheet insertion.
+- [`storyline_builder.py`](../storyline_builder.py) — Time-group storyline builder and `build_group_edls_from_storyline()`, which accepts an optional `on_section_judged(group_id, seg, judged_entry)` callback to stream LLM keep/skip decisions into the UI as each section finishes.
 - [`EDL_Prompt.md`](../EDL_Prompt.md) — Editable prompt templates for the three Gemini passes; `llm_edl.py` loads the named section and substitutes runtime values.
 
 ## Tests, Launch, Dependencies
 
 - [`test_contact_sheet_view.py`](../test_contact_sheet_view.py) — Tests Contact Sheet frame grouping, flat/360 row layout, and event timestamp formatting.
 - [`test_contact_sheet_edl.py`](../test_contact_sheet_edl.py) — Tests direct Contact Sheet event-to-EDL mapping and invalid-event rejection.
+- [`test_edl_player.py`](../test_edl_player.py) — Tests `.audioacache` path resolution, hash collision avoidance, prev/next navigation, and pre-warm/finish playback lifecycle.
+- [`test_ui_add_group.py`](../test_ui_add_group.py) — Real Tkinter UI test (`root.mainloop()` + `root.after()`) verifying immediate `storyline_group_edl` placeholder insertion, `"Adding…"` button state, live section streaming, and finalization.
 - [`run.ps1`](../run.ps1) / [`run.sh`](../run.sh) — Launchers; PowerShell launcher installs required manifest dependencies when absent.
 - [`requirements.txt`](../requirements.txt) — Required Pillow and DuckDB; optional drag/drop and Whisper packages are listed as comments.
 - [`README.md`](../README.md) — User-facing short overview and launch instructions.

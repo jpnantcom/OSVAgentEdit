@@ -57,9 +57,21 @@ IGNORED_DIR_NAMES = {
 
 STATE_FILE = Path(__file__).resolve().parent / ".osv_agent_edit_state.json"
 THUMB_CACHE_DIR = Path(__file__).resolve().parent / ".thumb_cache"
+DEBUG_LOG_FILE = Path(__file__).resolve().parent / "osv_debug.log"
 
 CARD_THUMB_W = 168
 CARD_THUMB_H = 94
+
+
+def _debug_log(msg: str) -> None:
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    line = f"[{ts}] {msg}"
+    print(line, flush=True)
+    try:
+        with DEBUG_LOG_FILE.open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except Exception:
+        pass
 
 
 def _load_app_state() -> dict[str, Any]:
@@ -1707,22 +1719,28 @@ class OSVAgentEditApp:
 
         width = max(280, self._groups_canvas.winfo_width() - 16)
         height_changed = False
-        for index in range(start, end):
-            if index not in self._storyline_group_widgets:
-                frame = self._build_storyline_group_card(self._storyline_groups_data[index], width)
-                window_id = self._groups_canvas.create_window(
-                    8,
-                    self._storyline_group_layout[index][0],
-                    window=frame,
-                    anchor=tk.NW,
-                    width=width,
-                )
-                frame.update_idletasks()
-                actual_height = float(frame.winfo_reqheight())
-                self._storyline_group_widgets[index] = (frame, window_id)
-                if abs(actual_height - self._storyline_group_heights[index]) > 2:
-                    self._storyline_group_heights[index] = actual_height
-                    height_changed = True
+        if getattr(self, "_storyline_group_rendering", False):
+            return
+        self._storyline_group_rendering = True
+        try:
+            for index in range(start, end):
+                if index not in self._storyline_group_widgets:
+                    frame = self._build_storyline_group_card(self._storyline_groups_data[index], width)
+                    window_id = self._groups_canvas.create_window(
+                        8,
+                        self._storyline_group_layout[index][0],
+                        window=frame,
+                        anchor=tk.NW,
+                        width=width,
+                    )
+                    self._storyline_group_widgets[index] = (frame, window_id)
+                    frame.update_idletasks()
+                    actual_height = float(frame.winfo_reqheight())
+                    if abs(actual_height - self._storyline_group_heights[index]) > 2:
+                        self._storyline_group_heights[index] = actual_height
+                        height_changed = True
+        finally:
+            self._storyline_group_rendering = False
 
         if height_changed:
             self._rebuild_storyline_group_layout()
@@ -1766,8 +1784,8 @@ class OSVAgentEditApp:
         adding = self._active_group_edl_id == group_id
         add_button = MaterialButton(
             header_row,
-            text="Added" if already_added else ("Adding…" if adding else "Add to Timeline"),
-            variant="tonal" if already_added else "filled",
+            text="Adding…" if adding else ("Added" if already_added else "Add to Timeline"),
+            variant="tonal" if (already_added and not adding) else "filled",
             height=26,
             padx=8,
             bg=M3["surface_container"],
@@ -1775,7 +1793,14 @@ class OSVAgentEditApp:
         )
         add_button.pack(side=tk.RIGHT, padx=(6, 0))
         busy = self._analyzing_sources or self._llm_edl_running or self._storyline_running or self._storyline_groups_running or self._build_group_edls_running
-        add_button.set_enabled(bool(group_id) and not already_added and not busy)
+        btn_enabled = bool(group_id) and not already_added and not busy
+        add_button.set_enabled(btn_enabled)
+        _debug_log(
+            f"[GroupCard] group_id={group_id!r} already_added={already_added} adding={adding} "
+            f"busy={busy} (analyzing={self._analyzing_sources} llm_edl={self._llm_edl_running} "
+            f"storyline={self._storyline_running} groups={self._storyline_groups_running} "
+            f"build_group_edls={self._build_group_edls_running}) enabled={btn_enabled}"
+        )
 
         storyline = str(group.get("storyline") or "").strip()
         if storyline:
@@ -2231,6 +2256,12 @@ class OSVAgentEditApp:
         self._global_status_var.set("Storyline Building complete.")
 
     def _add_storyline_group_to_timeline(self, group_id: str) -> None:
+        _debug_log(
+            f"[AddGroupClick] group_id={group_id!r} analyzing={self._analyzing_sources} "
+            f"llm_edl={self._llm_edl_running} storyline={self._storyline_running} "
+            f"groups={self._storyline_groups_running} build_group_edls={self._build_group_edls_running} "
+            f"active_group={self._active_group_edl_id!r}"
+        )
         if (
             self._analyzing_sources
             or self._llm_edl_running
@@ -2238,10 +2269,15 @@ class OSVAgentEditApp:
             or self._storyline_groups_running
             or self._build_group_edls_running
         ):
+            _debug_log(f"[AddGroupClick] IGNORED: busy flag set for group_id={group_id!r}")
             return
         groups = self._storyline_groups_data or self.project.storyline_plan.get("time_groups") or []
         group = next((g for g in groups if str(g.get("group_id") or "") == group_id), None)
         if group is None:
+            _debug_log(
+                f"[AddGroupClick] IGNORED: group_id={group_id!r} not found in "
+                f"{[str(g.get('group_id') or '') for g in groups]}"
+            )
             return
         if any(
             doc.schema_kind == "storyline_group_edl"
@@ -2249,6 +2285,7 @@ class OSVAgentEditApp:
             and str(doc.raw.get("group_id") or "") == group_id
             for doc in self.project.edls
         ):
+            _debug_log(f"[AddGroupClick] IGNORED: group_id={group_id!r} already exists in project.edls")
             return
 
         project = self.project
@@ -2256,6 +2293,42 @@ class OSVAgentEditApp:
         self._build_group_edls_running = True
         self._active_group_edl_id = group_id
         self._build_groups_btn.set_enabled(False)
+
+        # Immediately insert a live group EDL placeholder on the timeline
+        header_time = str(group.get("header_time") or "Unknown Time")
+        location = str(group.get("location") or "").strip() or "Unknown location"
+        edl_name = f"{header_time} - {location}" if location and location != "…" else header_time
+        first_clip = next((c for c in (group.get("clips") or []) if isinstance(c, dict)), {})
+        first_source = str(first_clip.get("file_path") or "")
+        live_doc = EDLDocument(
+            edl_id=f"edl_grp_{group_id}_{int(time.time() * 1000) % 1_000_000:06d}",
+            name=edl_name,
+            path=None,
+            schema_kind="storyline_group_edl",
+            default_fps=50.0,
+            segments=[],
+            raw={
+                "group_id": group_id,
+                "header_time": header_time,
+                "location": location,
+                "storyline": str(group.get("storyline") or ""),
+                "source_path": first_source,
+                "status": "judging",
+                "included_count": 0,
+                "total_judged": 0,
+            },
+        )
+        new_idx = len(project.edls)
+        project.edls.append(live_doc)
+        self.selected_edl_idx = new_idx
+        self.selected_sec_idx = -1
+        _debug_log(
+            f"[AddGroupClick] Inserted live EDL doc id={live_doc.edl_id} at idx={new_idx} "
+            f"clips={len(group.get('clips') or [])} sources={len(sources)}"
+        )
+        self._rebuild_storyboard_tree()
+        self._draw_timeline()
+
         self._groups_progress_var.set(f"Drafting storyline & judging sections for {group_id}…")
         self._global_status_var.set("Storyline EDL Judge: starting…")
         if self._storyline_groups_visible:
@@ -2274,6 +2347,9 @@ class OSVAgentEditApp:
         sources: list[SourceMediaItem],
         group_id: str,
     ) -> None:
+        import traceback
+
+        _debug_log(f"[GroupWorker] STARTED group_id={group_id!r} groups={len(groups)} sources={len(sources)}")
         updated_groups: list[dict[str, Any]] | None = None
         edl_docs: list[EDLDocument] = []
         error: str | None = None
@@ -2281,12 +2357,26 @@ class OSVAgentEditApp:
             from storyline_builder import build_group_edls_from_storyline
 
             def _on_progress(msg: str) -> None:
+                _debug_log(f"[GroupWorker:progress] {msg}")
                 if not self._analysis_stop:
                     self.root.after(0, lambda m=msg: (self._groups_progress_var.set(m), self._global_status_var.set(m)))
 
-            def _on_group_storyline(group_id: str, storyline: str) -> None:
+            def _on_group_storyline(gid: str, storyline: str) -> None:
+                _debug_log(f"[GroupWorker:storyline] group_id={gid!r} len={len(storyline)}")
                 if not self._analysis_stop:
-                    self.root.after(0, lambda p=project, gid=group_id, st=storyline: self._apply_group_storyline(p, gid, st))
+                    self.root.after(0, lambda p=project, g=gid, st=storyline: self._apply_group_storyline(p, g, st))
+
+            def _on_section_judged(gid: str, seg: EDLSegment, judged_entry: dict[str, Any]) -> None:
+                _debug_log(
+                    f"[GroupWorker:section] group_id={gid!r} seg={seg.id} clip={seg.clip_id} "
+                    f"range={seg.in_sec:.2f}-{seg.out_sec:.2f} include={judged_entry.get('include')} "
+                    f"beat={seg.beat!r}"
+                )
+                if not self._analysis_stop:
+                    self.root.after(
+                        0,
+                        lambda p=project, g=gid, s=seg, je=judged_entry: self._apply_group_section_judged(p, g, s, je),
+                    )
 
             updated_groups, edl_docs = build_group_edls_from_storyline(
                 groups,
@@ -2294,16 +2384,33 @@ class OSVAgentEditApp:
                 **self._project_llm_kwargs(project),
                 on_progress=_on_progress,
                 on_group_storyline=_on_group_storyline,
+                on_section_judged=_on_section_judged,
+            )
+            _debug_log(
+                f"[GroupWorker] build_group_edls_from_storyline returned "
+                f"updated_groups={len(updated_groups or [])} edl_docs={len(edl_docs)}"
             )
         except Exception as exc:
             error = str(exc)
+            _debug_log(f"[GroupWorker] EXCEPTION: {exc}\n{traceback.format_exc()}")
 
         if self._analysis_stop:
+            _debug_log(f"[GroupWorker] ABORTED (_analysis_stop=True) group_id={group_id!r}")
             return
         self.root.after(
             0,
             lambda p=project, gid=group_id, ug=updated_groups, edls=edl_docs, err=error: self._finish_group_edls_worker(p, gid, ug, edls, err),
         )
+
+    def _find_group_edl(self, project: ProjectDocument, group_id: str) -> tuple[int, EDLDocument] | None:
+        for idx, doc in enumerate(project.edls):
+            if (
+                doc.schema_kind == "storyline_group_edl"
+                and isinstance(doc.raw, dict)
+                and str(doc.raw.get("group_id") or "") == group_id
+            ):
+                return idx, doc
+        return None
 
     def _apply_group_storyline(self, project: ProjectDocument, group_id: str, storyline: str) -> None:
         if self.project is not project:
@@ -2312,8 +2419,56 @@ class OSVAgentEditApp:
             if grp.get("group_id") == group_id:
                 grp["storyline"] = storyline
                 break
+        found = self._find_group_edl(project, group_id)
+        if found is not None:
+            _idx, doc = found
+            doc.raw["storyline"] = storyline
         if self._storyline_groups_visible:
             self._render_storyline_groups(self._storyline_groups_data)
+
+    def _apply_group_section_judged(
+        self,
+        project: ProjectDocument,
+        group_id: str,
+        seg: EDLSegment,
+        judged_entry: dict[str, Any],
+    ) -> None:
+        if self.project is not project:
+            return
+        found = self._find_group_edl(project, group_id)
+        if found is None:
+            _debug_log(f"[ApplySection] LIVE DOC NOT FOUND for group_id={group_id!r}")
+            return
+        edl_idx, doc = found
+        was_empty = not doc.segments
+        doc.segments.append(seg)
+        total_judged = len(doc.segments)
+        included_count = sum(1 for s in doc.segments if s.raw.get("included", True))
+        doc.raw["total_judged"] = total_judged
+        doc.raw["included_count"] = included_count
+        if not doc.raw.get("source_path") and seg.source_path:
+            doc.raw["source_path"] = seg.source_path
+
+        for grp in self._storyline_groups_data:
+            if str(grp.get("group_id") or "") == group_id:
+                js = grp.setdefault("judged_sections", [])
+                if isinstance(js, list):
+                    js.append(judged_entry)
+                break
+
+        if was_empty and self.selected_edl_idx == edl_idx:
+            self.selected_sec_idx = 0
+            if not self.player.is_playing:
+                self.playhead_sec = project.start_time_for(edl_idx, 0)
+                self._schedule_render(immediate=False)
+
+        self._rebuild_storyboard_tree()
+        self._draw_timeline()
+        decision = "KEEP" if judged_entry.get("include") else "SKIP"
+        msg = f"EDL Judge {group_id}: {decision} {seg.beat} ({included_count}/{total_judged} kept · {doc.total_duration_sec:.1f}s)"
+        _debug_log(f"[ApplySection] {msg}")
+        self._groups_progress_var.set(msg)
+        self._global_status_var.set(msg)
 
     def _finish_group_edls_worker(
         self,
@@ -2323,15 +2478,31 @@ class OSVAgentEditApp:
         edl_docs: list[EDLDocument],
         error: str | None,
     ) -> None:
+        _debug_log(
+            f"[GroupFinish] group_id={group_id!r} error={error!r} "
+            f"updated_groups={None if updated_groups is None else len(updated_groups)} edl_docs={len(edl_docs)}"
+        )
         self._build_group_edls_running = False
         self._active_group_edl_id = None
         self._update_storyline_buttons()
         if self.project is not project:
+            _debug_log("[GroupFinish] project changed; ignoring")
             return
+        found = self._find_group_edl(project, group_id)
         if error or updated_groups is None:
+            if found is not None:
+                f_idx, f_doc = found
+                if not f_doc.segments:
+                    del project.edls[f_idx]
+                    self.selected_edl_idx = min(self.selected_edl_idx, len(project.edls) - 1)
+                    self.selected_sec_idx = 0 if (self.selected_edl_idx >= 0 and project.edls[self.selected_edl_idx].segments) else -1
+                else:
+                    f_doc.raw["status"] = "error"
             msg = f"EDL Judge failed: {error or 'Unknown error.'}"
             self._groups_progress_var.set(msg)
             self._global_status_var.set(msg)
+            self._rebuild_storyboard_tree()
+            self._draw_timeline()
             if self._storyline_groups_visible:
                 self._render_storyline_groups(self._storyline_groups_data)
             return
@@ -2344,29 +2515,44 @@ class OSVAgentEditApp:
         plan = dict(project.storyline_plan or {})
         plan["time_groups"] = self._storyline_groups_data
         project.storyline_plan = plan
-        existing_group_ids = {
-            str(doc.raw.get("group_id") or "")
-            for doc in project.edls
-            if doc.schema_kind == "storyline_group_edl" and isinstance(doc.raw, dict)
-        }
-        new_docs = [
-            doc for doc in edl_docs
-            if not isinstance(doc.raw, dict) or str(doc.raw.get("group_id") or "") not in existing_group_ids
-        ]
-        first_new_idx = len(project.edls)
-        project.edls.extend(new_docs)
-        if new_docs:
+
+        final_doc = next(
+            (doc for doc in edl_docs if isinstance(doc.raw, dict) and str(doc.raw.get("group_id") or "") == group_id),
+            None,
+        )
+        added_any = False
+        if found is not None:
+            f_idx, live_doc = found
+            if final_doc is not None:
+                live_doc.name = final_doc.name
+                live_doc.segments = final_doc.segments
+                live_doc.raw = dict(final_doc.raw)
+                live_doc.raw["status"] = "ready"
+                self.selected_edl_idx = f_idx
+                self.selected_sec_idx = 0 if live_doc.segments else -1
+                added_any = True
+            else:
+                del project.edls[f_idx]
+                self.selected_edl_idx = min(self.selected_edl_idx, len(project.edls) - 1)
+                self.selected_sec_idx = 0 if (self.selected_edl_idx >= 0 and project.edls[self.selected_edl_idx].segments) else -1
+        elif final_doc is not None:
+            first_new_idx = len(project.edls)
+            final_doc.raw["status"] = "ready"
+            project.edls.append(final_doc)
             self.selected_edl_idx = first_new_idx
-            self.selected_sec_idx = 0 if new_docs[0].segments else -1
+            self.selected_sec_idx = 0 if final_doc.segments else -1
             self.playhead_sec = 0.0
+            added_any = True
+
         self._save_project_quietly()
-        self._refresh_tree()
+        self._rebuild_storyboard_tree()
         self._draw_timeline()
         if self._storyline_groups_visible:
             self._render_storyline_groups(self._storyline_groups_data)
-        if new_docs:
-            total_segs = sum(len(d.segments) for d in new_docs)
-            self._groups_progress_var.set(f"Added {group_id} to the timeline ({total_segs} section(s)).")
+        if added_any and final_doc is not None:
+            total_segs = len(final_doc.segments)
+            inc_count = int(final_doc.raw.get("included_count") or 0)
+            self._groups_progress_var.set(f"Added {group_id} to the timeline ({inc_count}/{total_segs} kept).")
             self._global_status_var.set(f"Added {group_id} to the timeline.")
         else:
             self._groups_progress_var.set(f"No EDL sections were produced for {group_id}; nothing was added.")
