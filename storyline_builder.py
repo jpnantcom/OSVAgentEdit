@@ -86,8 +86,19 @@ OVERALL_NARRATIVE_SCHEMA: dict[str, Any] = {
                 "required": ["title", "date_range", "narrative", "group_ids"],
             },
         },
+        "excluded_groups": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "group_id": {"type": "STRING"},
+                    "reason": {"type": "STRING"},
+                },
+                "required": ["group_id", "reason"],
+            },
+        },
     },
-    "required": ["overall_narrative", "story_groups"],
+    "required": ["overall_narrative", "story_groups", "excluded_groups"],
 }
 
 _FILENAME_TS_RE = re.compile(r"(\d{4})(\d{2})(\d{2})[_-]?(\d{2})(\d{2})(\d{2})")
@@ -1231,6 +1242,30 @@ def build_overall_story_groups(
             }
         )
 
+    raw_excluded = raw.get("excluded_groups")
+    if isinstance(raw_excluded, list):
+        for ex in raw_excluded:
+            if not isinstance(ex, dict):
+                continue
+            gid = str(ex.get("group_id") or "").strip()
+            if gid not in group_by_id or gid in used_ids:
+                continue
+            used_ids.add(gid)
+            grp = group_by_id[gid]
+            reason = str(ex.get("reason") or "").strip() or "Excluded from storyline."
+            location = str(grp.get("location") or "").strip() or str(grp.get("header_time") or gid)
+            story_groups.append(
+                {
+                    "story_id": f"S{len(story_groups) + 1:02d}",
+                    "date_range": _derive_story_date_range([grp]),
+                    "title": location,
+                    "narrative": "",
+                    "group_ids": [gid],
+                    "excluded": True,
+                    "exclude_reason": reason,
+                }
+            )
+
     leftover_ids = [gid for gid in ordered_ids if gid not in used_ids]
     if leftover_ids:
         members = [group_by_id[gid] for gid in leftover_ids]
@@ -1248,6 +1283,9 @@ def build_overall_story_groups(
     for idx, sg in enumerate(story_groups, start=1):
         sg["story_id"] = f"S{idx:02d}"
 
+    excluded_count = sum(1 for sg in story_groups if sg.get("excluded"))
+    chapter_count = len(story_groups) - excluded_count
     if on_progress:
-        on_progress(f"Storyline: created {len(story_groups)} story group(s) from {len(valid_groups)} clip group(s).")
+        suffix = f" ({excluded_count} excluded)" if excluded_count else ""
+        on_progress(f"Storyline: created {chapter_count} story chapter(s) from {len(valid_groups)} clip group(s){suffix}.")
     return overall_narrative, story_groups

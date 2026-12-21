@@ -669,7 +669,11 @@ class OSVAgentEditApp:
         saved_stories = (self.project.storyline_plan or {}).get("story_groups") or []
         self._storyline_story_groups = list(saved_stories) if isinstance(saved_stories, list) else []
         self._storyline_overall_narrative = str((self.project.storyline_plan or {}).get("overall_narrative") or "")
-        self._collapsed_story_groups.clear()
+        self._collapsed_story_groups = {
+            str(sg.get("story_id") or "")
+            for sg in self._storyline_story_groups
+            if isinstance(sg, dict) and sg.get("excluded") and sg.get("story_id")
+        }
         self._pending_group_edl_queue.clear()
         self._set_blocked(False)
         self._working_folder_var.set(self.project.working_folder or "No folder selected")
@@ -1717,11 +1721,17 @@ class OSVAgentEditApp:
             sg = item["story"]
             story_id = str(sg.get("story_id") or "")
             collapsed = story_id in self._collapsed_story_groups
+            is_excluded = bool(sg.get("excluded"))
             height = 42
+            text_width = max(120, width - 36)
+            if is_excluded:
+                exclude_reason = str(sg.get("exclude_reason") or "").strip()
+                if exclude_reason:
+                    reason_text = f"Removed: {exclude_reason}"
+                    height += len(self._wrap_storyline_text(reason_text, self._storyline_body_font, text_width, 4)) * 14 + 8
             if not collapsed:
                 narrative = str(sg.get("narrative") or "").strip()
                 if narrative:
-                    text_width = max(120, width - 36)
                     height += len(self._wrap_storyline_text(narrative, self._storyline_body_font, text_width, 6)) * 15 + 10
             return float(height)
         indented = bool(item.get("indented"))
@@ -1933,34 +1943,45 @@ class OSVAgentEditApp:
         story_id = str(sg.get("story_id") or "")
         member_ids: list[str] = list(item.get("group_ids") or [])
         collapsed = story_id in self._collapsed_story_groups
+        is_excluded = bool(sg.get("excluded"))
+        exclude_reason = str(sg.get("exclude_reason") or "").strip()
+
+        card_bg = M3["surface_container"] if is_excluded else M3["surface_high"]
+        accent_color = M3["error"] if is_excluded else M3["primary"]
+        border_color = M3["outline_variant"] if (collapsed or is_excluded) else M3["primary"]
 
         outer = tk.Frame(
             self._groups_canvas,
-            bg=M3["surface_high"],
+            bg=card_bg,
             highlightthickness=1,
-            highlightbackground=M3["primary"] if not collapsed else M3["outline_variant"],
+            highlightbackground=border_color,
         )
-        accent = tk.Frame(outer, bg=M3["primary"], width=4)
+        accent = tk.Frame(outer, bg=accent_color, width=4)
         accent.pack(side=tk.LEFT, fill=tk.Y)
 
-        body = tk.Frame(outer, bg=M3["surface_high"], padx=8, pady=6)
+        body = tk.Frame(outer, bg=card_bg, padx=8, pady=6)
         body.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
-        header_row = tk.Frame(body, bg=M3["surface_high"])
+        header_row = tk.Frame(body, bg=card_bg)
         header_row.pack(fill=tk.X)
 
         chevron = "▶" if collapsed else "▼"
         date_range = str(sg.get("date_range") or "").strip()
-        title = str(sg.get("title") or "Story Chapter").strip()
+        title = str(sg.get("title") or ("Excluded Group" if is_excluded else "Story Chapter")).strip()
         label_core = f"{date_range} : {title}" if date_range else title
-        count_suffix = f"  ({len(member_ids)})" if member_ids else ""
-        full_title = f"{chevron}  {label_core}{count_suffix}"
+        if is_excluded:
+            full_title = f"{chevron}  Excluded · {label_core}"
+            title_fg = M3["error"]
+        else:
+            count_suffix = f"  ({len(member_ids)})" if member_ids else ""
+            full_title = f"{chevron}  {label_core}{count_suffix}"
+            title_fg = M3["primary"]
 
         title_lbl = tk.Label(
             header_row,
             text=full_title,
-            bg=M3["surface_high"],
-            fg=M3["primary"],
+            bg=card_bg,
+            fg=title_fg,
             font=FONTS["body_bold"],
             anchor=tk.W,
             cursor="hand2",
@@ -1968,44 +1989,63 @@ class OSVAgentEditApp:
         title_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
         title_lbl.bind("<Button-1>", lambda _e, sid=story_id: self._toggle_story_group(sid))
 
-        existing_gids = {
-            str(doc.raw.get("group_id") or "")
-            for doc in self.project.edls
-            if doc.schema_kind == "storyline_group_edl" and isinstance(doc.raw, dict)
-        }
-        all_added = bool(member_ids) and all(gid in existing_gids for gid in member_ids)
-        adding = bool(
-            self._active_group_edl_id in member_ids
-            or any(gid in member_ids for gid in self._pending_group_edl_queue)
-        )
-        add_btn = MaterialButton(
-            header_row,
-            text="Adding…" if adding else ("Added" if all_added else "Add to Timeline"),
-            variant="tonal" if (all_added and not adding) else "filled",
-            height=24,
-            padx=8,
-            bg=M3["surface_high"],
-            command=lambda sid=story_id: self._add_story_group_to_timeline(sid),
-        )
-        add_btn.pack(side=tk.RIGHT, padx=(6, 0))
-        busy = (
-            self._analyzing_sources
-            or self._llm_edl_running
-            or self._storyline_running
-            or self._storyline_groups_running
-            or self._storyline_overall_running
-            or self._build_group_edls_running
-        )
-        add_btn.set_enabled(bool(member_ids) and not all_added and not busy)
+        if not is_excluded:
+            existing_gids = {
+                str(doc.raw.get("group_id") or "")
+                for doc in self.project.edls
+                if doc.schema_kind == "storyline_group_edl" and isinstance(doc.raw, dict)
+            }
+            all_added = bool(member_ids) and all(gid in existing_gids for gid in member_ids)
+            adding = bool(
+                self._active_group_edl_id in member_ids
+                or any(gid in member_ids for gid in self._pending_group_edl_queue)
+            )
+            add_btn = MaterialButton(
+                header_row,
+                text="Adding…" if adding else ("Added" if all_added else "Add Chapter"),
+                variant="tonal" if (all_added and not adding) else "filled",
+                height=24,
+                padx=8,
+                bg=card_bg,
+                command=lambda sid=story_id: self._add_story_group_to_timeline(sid),
+            )
+            add_btn.pack(side=tk.RIGHT, padx=(6, 0))
+            busy = (
+                self._analyzing_sources
+                or self._llm_edl_running
+                or self._storyline_running
+                or self._storyline_groups_running
+                or self._storyline_overall_running
+                or self._build_group_edls_running
+            )
+            add_btn.set_enabled(bool(member_ids) and not all_added and not busy)
+
+        text_width = max(120, width - 36)
+        if is_excluded and exclude_reason:
+            reason_text = f"Removed: {exclude_reason}"
+            reason_lines = self._wrap_storyline_text(reason_text, self._storyline_body_font, text_width, 4)
+            reason_lbl = tk.Label(
+                body,
+                text="\n".join(reason_lines),
+                bg=card_bg,
+                fg=M3["on_surface_muted"],
+                font=("Segoe UI", 8, "italic"),
+                anchor=tk.W,
+                justify=tk.LEFT,
+                height=len(reason_lines),
+                wraplength=text_width,
+                cursor="hand2",
+            )
+            reason_lbl.pack(fill=tk.X, pady=(4, 0))
+            reason_lbl.bind("<Button-1>", lambda _e, sid=story_id: self._toggle_story_group(sid))
 
         narrative = str(sg.get("narrative") or "").strip()
         if not collapsed and narrative:
-            text_width = max(120, width - 36)
             narr_lines = self._wrap_storyline_text(narrative, self._storyline_body_font, text_width, 6)
             tk.Label(
                 body,
                 text="\n".join(narr_lines),
-                bg=M3["surface_high"],
+                bg=card_bg,
                 fg=M3["on_surface"],
                 font=FONTS["caption"],
                 anchor=tk.W,
@@ -2492,6 +2532,11 @@ class OSVAgentEditApp:
             return
         self._storyline_overall_narrative = overall_narrative
         self._storyline_story_groups = story_groups
+        self._collapsed_story_groups = {
+            str(sg.get("story_id") or "")
+            for sg in story_groups
+            if isinstance(sg, dict) and sg.get("excluded") and sg.get("story_id")
+        }
         plan = dict(project.storyline_plan or {})
         plan["time_groups"] = self._storyline_groups_data
         plan["overall_narrative"] = overall_narrative
@@ -2502,7 +2547,10 @@ class OSVAgentEditApp:
             self._group_stories_btn.set_text("Regroup Stories" if story_groups else "Group Stories")
         if self._storyline_groups_visible:
             self._render_storyline_groups(self._storyline_groups_data)
-        self._groups_progress_var.set(f"Grouped {len(self._storyline_groups_data)} clip group(s) into {len(story_groups)} story chapter(s).")
+        ex_count = sum(1 for sg in story_groups if isinstance(sg, dict) and sg.get("excluded"))
+        ch_count = len(story_groups) - ex_count
+        ex_suffix = f" ({ex_count} excluded)" if ex_count else ""
+        self._groups_progress_var.set(f"Grouped {len(self._storyline_groups_data)} clip group(s) into {ch_count} chapter(s){ex_suffix}.")
         self._global_status_var.set("Story chapters ready.")
 
     def _run_storyline_groups_worker(
@@ -2631,6 +2679,11 @@ class OSVAgentEditApp:
         self._storyline_groups_data = groups
         self._storyline_overall_narrative = overall_narrative
         self._storyline_story_groups = list(story_groups or [])
+        self._collapsed_story_groups = {
+            str(sg.get("story_id") or "")
+            for sg in self._storyline_story_groups
+            if isinstance(sg, dict) and sg.get("excluded") and sg.get("story_id")
+        }
         plan = dict(project.storyline_plan or {})
         plan["time_groups"] = groups
         plan["overall_narrative"] = overall_narrative
