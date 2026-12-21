@@ -14,17 +14,17 @@ from ui_theme import FONTS, M3, TIMELINE_PALETTES, make_hairline
 EDGE_HIT_PX = 7
 MIN_SEG_DUR = 0.2
 PAD_X = 18
-TOP_CARD_WIDTH = 224
-TOP_CARD_HEIGHT = 70
-TOP_CARD_GAP = 8
-TOP_THUMB_SIZE = (88, 50)
+TOP_CARD_WIDTH = 340
+TOP_CARD_HEIGHT = 104
+TOP_CARD_GAP = 10
+TOP_THUMB_SIZE = (76, 44)
 EDL_PIXELS_PER_SECOND = 48.0
 
 
 class DualTrackTimeline(tk.Frame):
     """Two-track Material 3 timeline:
-    Top track    - Clip Overview (1 block per EDL; click to inspect, drag to reorder).
-    Bottom track - EDL View (slices + keyframes + drag-edge trim/extend for selected clip).
+    Top track    - Storyline Groups (1 card per group; shows clips & analysis; click to inspect, drag to reorder).
+    Bottom track - Group EDL Sections (slices + keyframes + Include/Exclude pill for selected group).
     """
 
     def __init__(
@@ -77,12 +77,12 @@ class DualTrackTimeline(tk.Frame):
         top_hdr.pack(fill=tk.X)
         tk.Label(
             top_hdr,
-            text="STORYLINE TIMELINE",
+            text="STORYLINE GROUPS",
             bg=M3["surface_low"],
             fg=M3["on_surface_dim"],
             font=("Segoe UI", 7, "bold"),
         ).pack(side=tk.LEFT)
-        self._top_hint_var = tk.StringVar(value="Click to select  ·  Drag to reorder")
+        self._top_hint_var = tk.StringVar(value="Click group to view EDL sections  ·  Drag to reorder")
         tk.Label(
             top_hdr,
             textvariable=self._top_hint_var,
@@ -111,7 +111,7 @@ class DualTrackTimeline(tk.Frame):
 
             bot_hdr = tk.Frame(self, bg=M3["surface_low"], padx=14, pady=3)
             bot_hdr.pack(fill=tk.X)
-            self._bot_title_var = tk.StringVar(value="EDL VIEW")
+            self._bot_title_var = tk.StringVar(value="GROUP EDL SECTIONS")
             tk.Label(
                 bot_hdr,
                 textvariable=self._bot_title_var,
@@ -119,7 +119,7 @@ class DualTrackTimeline(tk.Frame):
                 fg=M3["on_surface_dim"],
                 font=("Segoe UI", 7, "bold"),
             ).pack(side=tk.LEFT)
-            self._bot_hint_var = tk.StringVar(value="Select a clip above to view slices & keyframes")
+            self._bot_hint_var = tk.StringVar(value="Click a group above to view its EDL sections")
             tk.Label(
                 bot_hdr,
                 textvariable=self._bot_hint_var,
@@ -155,7 +155,7 @@ class DualTrackTimeline(tk.Frame):
         if self._show_edl_view and selected_edl_idx != self._selected_edl_idx:
             self._bot_canvas.xview_moveto(0.0)
         self._blocked = blocked
-        self._top_hint_var.set("Locked during analysis" if blocked else "Click to select  ·  Drag to reorder")
+        self._top_hint_var.set("Locked during analysis" if blocked else "Click group to view EDL sections  ·  Drag to reorder")
         self._selected_edl_idx = selected_edl_idx
         self._selected_sec_idx = selected_sec_idx
         self._playhead_sec = playhead_sec
@@ -206,7 +206,7 @@ class DualTrackTimeline(tk.Frame):
             c.create_text(
                 w // 2,
                 h // 2,
-                text="Timeline locked while analysis runs…" if self._blocked else "No clips on timeline yet.",
+                text="Timeline locked while analysis runs…" if self._blocked else "No groups on timeline yet.",
                 fill=M3["on_surface_muted"] if self._blocked else M3["on_surface_dim"],
                 font=FONTS["caption"],
             )
@@ -256,19 +256,19 @@ class DualTrackTimeline(tk.Frame):
             )
             c.create_rectangle(x0 + 1, y0 + 1, x1 - 1, y0 + 3, fill=color, outline=color)
 
-            label = doc.name or (doc.path.stem if doc.path else f"Clip {edl_idx + 1}")
-            if len(label) > 17:
-                label = f"{label[:14]}..."
+            label = doc.name or (doc.path.stem if doc.path else f"Group {edl_idx + 1}")
+            if len(label) > 32:
+                label = f"{label[:29]}…"
             text_x = x0 + TOP_THUMB_SIZE[0] + 16
             first_source = next((seg.source_path for seg in doc.segments if seg.source_path), "")
             if not first_source:
                 first_source = str(raw_doc.get("source_path") or "")
             thumbnail = self._get_thumbnail(first_source) if first_source else None
             if thumbnail is None:
-                thumb_x0, thumb_y0 = x0 + 7, y0 + 8
+                thumb_x0, thumb_y0 = x0 + 8, y0 + 9
                 thumb_x1, thumb_y1 = thumb_x0 + TOP_THUMB_SIZE[0], thumb_y0 + TOP_THUMB_SIZE[1]
                 c.create_rectangle(thumb_x0, thumb_y0, thumb_x1, thumb_y1, fill=M3["surface_highest"], outline=M3["outline_variant"])
-                media_label = Path(first_source).suffix.upper().lstrip(".") if first_source else "EDL"
+                media_label = "GRP" if doc.schema_kind == "storyline_group_edl" else (Path(first_source).suffix.upper().lstrip(".") if first_source else "EDL")
                 c.create_text((thumb_x0 + thumb_x1) / 2, (thumb_y0 + thumb_y1) / 2, text=media_label or "MEDIA", fill=M3["on_surface_muted"], font=FONTS["caption"])
             else:
                 photo = self._top_photo_cache.get(first_source.lower())
@@ -276,8 +276,10 @@ class DualTrackTimeline(tk.Frame):
                     fitted = thumbnail.convert("RGB").resize(TOP_THUMB_SIZE, Image.Resampling.BILINEAR)
                     photo = ImageTk.PhotoImage(fitted, master=c)
                     self._top_photo_cache[first_source.lower()] = photo
-                c.create_image(x0 + 7, y0 + 8, image=photo, anchor=tk.NW)
+                c.create_image(x0 + 8, y0 + 9, image=photo, anchor=tk.NW)
 
+            inc_n = sum(1 for s in doc.segments if not (isinstance(s.raw, dict) and s.raw.get("included") is False))
+            tot_n = len(doc.segments)
             if is_draft:
                 role = str(sl_meta.get("story_role") or "clip").upper()
                 est_dur = float(raw_doc.get("estimated_duration_sec") or 0.0)
@@ -288,30 +290,73 @@ class DualTrackTimeline(tk.Frame):
                 else:
                     subtitle = f"{role} · Draft (~{est_dur:.0f}s)"
             elif is_group_judging:
-                inc_n = int(raw_doc.get("included_count") or 0)
-                tot_n = int(raw_doc.get("total_judged") or 0)
                 if tot_n == 0:
                     subtitle = "Judging sections…"
                 else:
                     subtitle = f"{doc.total_duration_sec:.1f}s · {inc_n}/{tot_n} kept…"
             elif is_group_error:
-                subtitle = f"{doc.total_duration_sec:.1f}s · Error"
+                subtitle = f"{doc.total_duration_sec:.1f}s · {inc_n}/{tot_n} kept · Error"
+            elif doc.schema_kind == "storyline_group_edl":
+                subtitle = f"{doc.total_duration_sec:.1f}s · {inc_n}/{tot_n} kept"
             else:
-                subtitle = f"{doc.total_duration_sec:.1f}s · {len(doc.segments)} slice(s)"
+                subtitle = f"{doc.total_duration_sec:.1f}s · {tot_n} section(s)"
 
             c.create_text(
-                text_x, y0 + 15,
+                text_x, y0 + 18,
                 text=label,
                 anchor=tk.W,
                 fill=M3["on_surface"],
                 font=FONTS["label"],
             )
             c.create_text(
-                text_x, y0 + 44,
+                text_x, y0 + 38,
                 text=subtitle,
                 anchor=tk.W,
-                fill=M3["on_surface_muted"],
+                fill=M3["warning"] if is_group_judging else (M3["error"] if is_group_error else M3["on_surface_muted"]),
                 font=FONTS["mono_sm"],
+            )
+
+            # Group clips list
+            raw_clips = raw_doc.get("clips")
+            clip_names: list[str] = []
+            if isinstance(raw_clips, list):
+                for ce in raw_clips:
+                    if isinstance(ce, dict):
+                        cname = str(ce.get("clip_id") or ce.get("filename") or "").strip()
+                        if cname and cname not in clip_names:
+                            clip_names.append(cname)
+                    elif isinstance(ce, str) and ce.strip() and ce.strip() not in clip_names:
+                        clip_names.append(ce.strip())
+            if not clip_names:
+                for seg in doc.segments:
+                    cname = str(seg.clip_id or (Path(seg.source_path).stem if seg.source_path else "")).strip()
+                    if cname and cname not in clip_names:
+                        clip_names.append(cname)
+            clips_text = f"Clips ({len(clip_names)}): {', '.join(clip_names)}" if clip_names else "Clips: (none)"
+            if len(clips_text) > 52:
+                clips_text = clips_text[:49] + "…"
+            c.create_text(
+                x0 + 8, y0 + 61,
+                text=clips_text,
+                anchor=tk.W,
+                fill=M3["primary"],
+                font=("Segoe UI", 7, "bold"),
+            )
+
+            # Group analysis / storyline text
+            analysis_text = str(raw_doc.get("storyline") or "").strip().replace("\n", " ")
+            if not analysis_text:
+                analysis_text = "Drafting group analysis…" if is_group_judging else "No group analysis yet."
+            if len(analysis_text) > 105:
+                analysis_text = analysis_text[:102] + "…"
+            c.create_text(
+                x0 + 8, y0 + 73,
+                text=analysis_text,
+                anchor=tk.NW,
+                fill=M3["on_surface_muted"],
+                font=("Segoe UI", 7),
+                width=TOP_CARD_WIDTH - 16,
+                justify=tk.LEFT,
             )
 
         # Drop indicator bar while dragging to reorder
@@ -392,32 +437,38 @@ class DualTrackTimeline(tk.Frame):
         w, h = max(1, c.winfo_width()), max(1, c.winfo_height())
 
         proj = self._get_project()
-        self._bot_hint_var.set("Locked during analysis" if self._blocked else "Select a clip above to view slices & keyframes")
+        self._bot_hint_var.set("Locked during analysis" if self._blocked else "Click a group above to view its EDL sections")
         if not (0 <= self._selected_edl_idx < len(proj.edls)):
-            self._bot_title_var.set("EDL VIEW")
+            self._bot_title_var.set("GROUP EDL SECTIONS")
             c.configure(scrollregion=(0, 0, w, h))
             c.create_text(
                 w // 2,
                 h // 2,
-                text="Timeline locked while analysis runs…" if self._blocked else "Click a clip on Clip Overview above to view its EDL slices & keyframes",
+                text="Timeline locked while analysis runs…" if self._blocked else "Click a group above to view its EDL sections",
                 fill=M3["on_surface_muted"] if self._blocked else M3["on_surface_dim"],
                 font=FONTS["caption"],
             )
             return
 
         doc: EDLDocument = proj.edls[self._selected_edl_idx]
+        raw_doc = doc.raw if isinstance(doc.raw, dict) else {}
         total = doc.total_duration_sec
-        name = doc.name or (doc.path.stem if doc.path else f"Clip {self._selected_edl_idx + 1}")
-        self._bot_title_var.set(f"EDL VIEW · {name}  ({total:.1f}s)")
+        inc_n = sum(1 for s in doc.segments if not (isinstance(s.raw, dict) and s.raw.get("included") is False))
+        name = doc.name or (doc.path.stem if doc.path else f"Group {self._selected_edl_idx + 1}")
+        self._bot_title_var.set(f"GROUP EDL · {name}  ({total:.1f}s · {inc_n}/{len(doc.segments)} kept)")
         self._bot_hint_var.set(
-            "Locked during analysis" if self._blocked else "Click slice to seek  ·  Click Include/Exclude pill  ·  Dimmed = removed"
+            "Locked during analysis" if self._blocked else "Click section to preview  ·  Click Include/Exclude pill  ·  Dimmed = dropped"
         )
 
         if total <= 0 or not doc.segments:
-            raw_doc = doc.raw if isinstance(doc.raw, dict) else {}
             sl_meta = raw_doc.get("storyline") if isinstance(raw_doc.get("storyline"), dict) else {}
+            grp_status = str(raw_doc.get("status") or "")
             c.configure(scrollregion=(0, 0, w, h))
-            if doc.schema_kind == "storyline_clip":
+            if doc.schema_kind == "storyline_group_edl" and grp_status == "judging":
+                msg = "Waiting for vLLM to analyze sections in this group…"
+            elif doc.schema_kind == "storyline_group_edl" and grp_status == "error":
+                msg = "Error judging sections for this group."
+            elif doc.schema_kind == "storyline_clip":
                 role = str(sl_meta.get("story_role") or "clip").upper()
                 score = sl_meta.get("story_score", "")
                 reason = str(sl_meta.get("story_reason") or "").strip()
@@ -430,12 +481,12 @@ class DualTrackTimeline(tk.Frame):
                 else:
                     msg = f"{header}\nDraft clip: click 'Generate EDL' in Storyboard to run per-clip EDL & 360° reframe."
             else:
-                msg = "This clip has no EDL slices."
+                msg = "This group has no EDL sections yet."
             c.create_text(
                 w // 2,
                 h // 2,
                 text=msg,
-                fill=M3["on_surface_dim"],
+                fill=M3["warning"] if grp_status == "judging" else M3["on_surface_dim"],
                 font=FONTS["caption"],
                 justify=tk.CENTER,
                 width=max(200, w - 40),
@@ -492,20 +543,35 @@ class DualTrackTimeline(tk.Frame):
             sub_color = M3["on_surface_dim"] if is_excluded else M3["on_surface_muted"]
 
             if draw_x1 - x0 > 64:
+                sec_title = seg.beat or seg.label
+                if len(sec_title) > 22 and draw_x1 - x0 < 180:
+                    sec_title = sec_title[:19] + "…"
                 c.create_text(
-                    x0 + 8, y0 + 16,
-                    text=seg.label,
+                    x0 + 8, y0 + 15,
+                    text=sec_title,
                     anchor=tk.W,
                     fill=text_color,
                     font=FONTS["label"],
                 )
                 c.create_text(
-                    x0 + 8, y0 + 32,
-                    text=f"{seg.in_sec:.1f}–{seg.out_sec:.1f}s · y{seg.yaw:.0f}°",
+                    x0 + 8, y0 + 31,
+                    text=f"{seg.clip_id} · {seg.in_sec:.1f}–{seg.out_sec:.1f}s",
                     anchor=tk.W,
                     fill=sub_color,
                     font=FONTS["mono_sm"],
                 )
+                if is_excluded and draw_x1 - x0 > 120:
+                    drop_reason = str((seg.raw or {}).get("judge_reason") or seg.note or "").strip().replace("\n", " ")
+                    drop_lbl = f"DROPPED: {drop_reason}" if drop_reason else "DROPPED"
+                    if len(drop_lbl) > 40:
+                        drop_lbl = drop_lbl[:37] + "…"
+                    c.create_text(
+                        x0 + 8, y0 + 45,
+                        text=drop_lbl,
+                        anchor=tk.W,
+                        fill=M3["warning"],
+                        font=("Segoe UI", 7),
+                    )
 
             # Clickable Include / Exclude pill on each section box
             pill_w = 50

@@ -1032,6 +1032,17 @@ def build_group_edls_from_storyline(
         if included_segments:
             included_count = sum(1 for seg in included_segments if seg.raw.get("included", True))
             edl_name = f"{header_time} - {location}" if location and location != "…" else header_time
+            compact_clips = [
+                {
+                    "clip_id": str(ce.get("clip_id") or ce.get("filename") or Path(str(ce.get("file_path") or "")).stem),
+                    "file_path": str(ce.get("file_path") or ""),
+                    "filename": str(ce.get("filename") or Path(str(ce.get("file_path") or "")).name),
+                    "duration_sec": float(ce.get("duration_sec") or 0.0),
+                }
+                for ce in out_clips
+                if isinstance(ce, dict)
+            ]
+            first_src = next((c["file_path"] for c in compact_clips if c["file_path"]), "")
             edl_docs.append(
                 EDLDocument(
                     edl_id=f"edl_grp_{group_id}_{uuid.uuid4().hex[:6]}",
@@ -1045,6 +1056,8 @@ def build_group_edls_from_storyline(
                         "header_time": header_time,
                         "location": location,
                         "storyline": group_storyline,
+                        "clips": compact_clips,
+                        "source_path": first_src,
                         "included_count": included_count,
                         "total_judged": len(judged_sections),
                     },

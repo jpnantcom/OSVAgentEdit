@@ -588,7 +588,7 @@ class OSVAgentEditApp:
 
         # --- BOTTOM: STORYLINE TIMELINE ---
         tl_panel = tk.Frame(main_vpane, bg=M3["surface_container"], highlightthickness=1, highlightbackground=M3["outline_variant"])
-        main_vpane.add(tl_panel, minsize=225, height=245)
+        main_vpane.add(tl_panel, minsize=280, height=320)
 
         transport = tk.Frame(tl_panel, bg=M3["surface_container"], padx=14, pady=8)
         transport.pack(fill=tk.X)
@@ -612,7 +612,7 @@ class OSVAgentEditApp:
             on_seek=self._set_playhead,
             on_segment_trimmed=self._on_timeline_segment_trimmed,
             on_toggle_section_included=self._toggle_section_included,
-            show_edl_view=False,
+            show_edl_view=True,
         )
         self.timeline_view.pack(fill=tk.BOTH, expand=True, padx=1, pady=1)
 
@@ -762,6 +762,16 @@ class OSVAgentEditApp:
             self._mark_saved()
         except Exception as exc:
             messagebox.showerror("Save failed", str(exc))
+
+    def _save_project_quietly(self) -> None:
+        if self.project.path is None:
+            return
+        try:
+            save_project(self.project, self.project.path)
+            self._update_project_header()
+            self._mark_saved()
+        except Exception as exc:
+            _debug_log(f"[SaveProjectQuietly] FAILED path={self.project.path!s} error={exc}")
 
     def _set_blocked(self, blocked: bool) -> None:
         self._analyzing_sources = blocked
@@ -1094,14 +1104,19 @@ class OSVAgentEditApp:
         issue = self._llm_preview_issue.strip()
         if not issue or width < 100 or height < 80:
             return
-        if len(issue) > 360:
-            issue = issue[:357] + "..."
-        box_top = max(8, height - 76)
-        outline = M3["warning"] if "needs_adjust" in self._llm_preview_issue else M3["outline_variant"]
-        canvas.create_rectangle(10, box_top, width - 10, height - 10, fill=M3["surface_container"], outline=outline)
+        if len(issue) > 420:
+            issue = issue[:417] + "..."
+        box_top = max(8, height - 88)
+        if "DROPPED" in issue or "needs_adjust" in issue:
+            outline = M3["warning"]
+        elif issue.startswith("KEPT"):
+            outline = M3["success"]
+        else:
+            outline = M3["outline_variant"]
+        canvas.create_rectangle(10, box_top, width - 10, height - 10, fill=M3["surface_container"], outline=outline, width=2 if outline != M3["outline_variant"] else 1)
         canvas.create_text(
             18,
-            box_top + 7,
+            box_top + 8,
             text=issue,
             anchor=tk.NW,
             fill=M3["on_surface"],
@@ -2298,8 +2313,17 @@ class OSVAgentEditApp:
         header_time = str(group.get("header_time") or "Unknown Time")
         location = str(group.get("location") or "").strip() or "Unknown location"
         edl_name = f"{header_time} - {location}" if location and location != "…" else header_time
-        first_clip = next((c for c in (group.get("clips") or []) if isinstance(c, dict)), {})
-        first_source = str(first_clip.get("file_path") or "")
+        compact_clips = [
+            {
+                "clip_id": str(c.get("clip_id") or c.get("filename") or Path(str(c.get("file_path") or "")).stem),
+                "file_path": str(c.get("file_path") or ""),
+                "filename": str(c.get("filename") or Path(str(c.get("file_path") or "")).name),
+                "duration_sec": float(c.get("duration_sec") or 0.0),
+            }
+            for c in (group.get("clips") or [])
+            if isinstance(c, dict)
+        ]
+        first_source = next((c["file_path"] for c in compact_clips if c["file_path"]), "")
         live_doc = EDLDocument(
             edl_id=f"edl_grp_{group_id}_{int(time.time() * 1000) % 1_000_000:06d}",
             name=edl_name,
@@ -2312,6 +2336,7 @@ class OSVAgentEditApp:
                 "header_time": header_time,
                 "location": location,
                 "storyline": str(group.get("storyline") or ""),
+                "clips": compact_clips,
                 "source_path": first_source,
                 "status": "judging",
                 "included_count": 0,
@@ -2423,6 +2448,7 @@ class OSVAgentEditApp:
         if found is not None:
             _idx, doc = found
             doc.raw["storyline"] = storyline
+        self._draw_timeline()
         if self._storyline_groups_visible:
             self._render_storyline_groups(self._storyline_groups_data)
 
@@ -2440,8 +2466,8 @@ class OSVAgentEditApp:
             _debug_log(f"[ApplySection] LIVE DOC NOT FOUND for group_id={group_id!r}")
             return
         edl_idx, doc = found
-        was_empty = not doc.segments
         doc.segments.append(seg)
+        new_sec_idx = len(doc.segments) - 1
         total_judged = len(doc.segments)
         included_count = sum(1 for s in doc.segments if s.raw.get("included", True))
         doc.raw["total_judged"] = total_judged
@@ -2456,15 +2482,26 @@ class OSVAgentEditApp:
                     js.append(judged_entry)
                 break
 
-        if was_empty and self.selected_edl_idx == edl_idx:
-            self.selected_sec_idx = 0
-            if not self.player.is_playing:
-                self.playhead_sec = project.start_time_for(edl_idx, 0)
-                self._schedule_render(immediate=False)
+        # Show the newly judged section in the preview pane with its keep/drop reason
+        include = bool(judged_entry.get("include"))
+        reason = str(judged_entry.get("reason") or seg.note or "").strip()
+        if include:
+            overlay = f"KEPT · {seg.clip_id} ({seg.in_sec:.1f}–{seg.out_sec:.1f}s): {reason or 'Included in group storyline.'}"
+        else:
+            overlay = f"DROPPED · {seg.clip_id} ({seg.in_sec:.1f}–{seg.out_sec:.1f}s): {reason or 'No reason provided.'}"
+        self._llm_preview_issue = overlay
+
+        self.selected_edl_idx = edl_idx
+        self.selected_sec_idx = new_sec_idx
+        if not self.player.is_playing:
+            self.playhead_sec = project.start_time_for(edl_idx, new_sec_idx) + seg.duration_sec * 0.5
+            self._schedule_render(immediate=True)
+        self._refresh_kf_ui(doc, seg)
+        self._redraw_preview_canvas()
 
         self._rebuild_storyboard_tree()
         self._draw_timeline()
-        decision = "KEEP" if judged_entry.get("include") else "SKIP"
+        decision = "KEEP" if include else "DROP"
         msg = f"EDL Judge {group_id}: {decision} {seg.beat} ({included_count}/{total_judged} kept · {doc.total_duration_sec:.1f}s)"
         _debug_log(f"[ApplySection] {msg}")
         self._groups_progress_var.set(msg)
@@ -2524,12 +2561,18 @@ class OSVAgentEditApp:
         if found is not None:
             f_idx, live_doc = found
             if final_doc is not None:
+                prev_clips = live_doc.raw.get("clips") if isinstance(live_doc.raw, dict) else None
+                prev_src = live_doc.raw.get("source_path") if isinstance(live_doc.raw, dict) else None
                 live_doc.name = final_doc.name
                 live_doc.segments = final_doc.segments
                 live_doc.raw = dict(final_doc.raw)
+                if not live_doc.raw.get("clips") and prev_clips:
+                    live_doc.raw["clips"] = prev_clips
+                if not live_doc.raw.get("source_path") and prev_src:
+                    live_doc.raw["source_path"] = prev_src
                 live_doc.raw["status"] = "ready"
                 self.selected_edl_idx = f_idx
-                self.selected_sec_idx = 0 if live_doc.segments else -1
+                self.selected_sec_idx = min(max(0, self.selected_sec_idx), len(live_doc.segments) - 1) if live_doc.segments else -1
                 added_any = True
             else:
                 del project.edls[f_idx]
@@ -2912,11 +2955,19 @@ class OSVAgentEditApp:
         self.fov_var.set(seg.fov)
         self.stab_var.set(seg.stab)
         self._updating_controls = False
+        seg_raw = seg.raw if isinstance(seg.raw, dict) else {}
+        if seg_raw.get("included") is False:
+            drop_reason = str(seg_raw.get("judge_reason") or seg.note or "").strip()
+            self._llm_preview_issue = f"DROPPED · {seg.clip_id} ({seg.in_sec:.1f}–{seg.out_sec:.1f}s): {drop_reason or 'No reason provided.'}"
+        elif not self._build_group_edls_running and not self._llm_edl_running:
+            self._llm_preview_issue = ""
         self._refresh_kf_ui(doc, seg)
         if jump_playhead:
             self.playhead_sec = self.project.start_time_for(edl_idx, sec_idx)
             self._draw_timeline()
             self._schedule_render(immediate=True)
+        else:
+            self._redraw_preview_canvas()
 
     def _refresh_kf_ui(self, doc: EDLDocument, seg: EDLSegment) -> None:
         self.kf_status_var.set(f"KF: {len(seg.keyframes)} ◆" if seg.keyframes else "KF: Static")
