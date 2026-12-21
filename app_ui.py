@@ -230,6 +230,11 @@ class OSVAgentEditApp:
         self._analyzing_sources = False
         self._llm_edl_running = False
         self._storyline_running = False
+        self._storyline_groups_running = False
+        self._build_group_edls_running = False
+        self._storyline_groups_visible = False
+        self._storyline_group_photos: dict[str, ImageTk.PhotoImage] = {}
+        self._storyline_groups_data: list[dict[str, Any]] = []
         self._llm_edl_project: ProjectDocument | None = None
         self._llm_edl_source_path: str | None = None
         self._llm_edl_draft_id: str | None = None
@@ -432,6 +437,8 @@ class OSVAgentEditApp:
         tk.Label(sb_hdr, textvariable=self._sb_title_var, bg=M3["surface_container"], fg=M3["primary"], font=FONTS["label"]).pack(side=tk.LEFT)
         self._rm_edl_btn = MaterialButton(sb_hdr, text="Remove", variant="text", height=24, padx=8, bg=M3["surface_container"], command=self._remove_selected_edl)
         self._rm_edl_btn.pack(side=tk.RIGHT)
+        self._build_groups_btn = MaterialButton(sb_hdr, text="Storyline", variant="tonal", height=24, padx=8, bg=M3["surface_container"], command=self._build_storyline_groups_clicked)
+        self._build_groups_btn.pack(side=tk.RIGHT, padx=(0, 4))
         self._sb_back_btn = MaterialButton(sb_hdr, text="↑ Storyboard", variant="text", height=24, padx=8, bg=M3["surface_container"], command=self._show_global_storyboard)
         make_hairline(sb_panel, "h").pack(fill=tk.X)
 
@@ -515,6 +522,42 @@ class OSVAgentEditApp:
         self._sb_lock_msg = tk.Label(self._sb_lock, text="Storyboard unlocks once every clip finishes analysis.", bg=M3["surface"], fg=M3["on_surface_muted"], font=FONTS["caption"], wraplength=240, justify=tk.CENTER)
         self._sb_lock_msg.pack()
 
+        self._sb_groups = tk.Frame(self._sb_body, bg=M3["surface"], padx=8, pady=8)
+        self._groups_progress_var = tk.StringVar(value="")
+        self._groups_progress_label = tk.Label(
+            self._sb_groups,
+            textvariable=self._groups_progress_var,
+            bg=M3["surface"],
+            fg=M3["primary"],
+            font=FONTS["caption"],
+            anchor=tk.W,
+            justify=tk.LEFT,
+            wraplength=290,
+        )
+        self._groups_progress_label.pack(fill=tk.X, pady=(0, 6))
+        groups_host = tk.Frame(self._sb_groups, bg=M3["surface_low"])
+        groups_host.pack(fill=tk.BOTH, expand=True)
+        self._groups_canvas = tk.Canvas(groups_host, bg=M3["surface_low"], highlightthickness=0, bd=0)
+        groups_scroll = ttk.Scrollbar(groups_host, orient=tk.VERTICAL, style="M3.Vertical.TScrollbar", command=self._groups_canvas.yview)
+        self._groups_inner = tk.Frame(self._groups_canvas, bg=M3["surface_low"], padx=6, pady=6)
+        self._groups_inner.bind("<Configure>", lambda _e: self._groups_canvas.configure(scrollregion=self._groups_canvas.bbox("all")))
+        self._groups_window = self._groups_canvas.create_window((0, 0), window=self._groups_inner, anchor="nw")
+        self._groups_canvas.bind("<Configure>", lambda e: self._groups_canvas.itemconfigure(self._groups_window, width=e.width))
+        self._groups_canvas.configure(yscrollcommand=groups_scroll.set)
+        self._groups_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        groups_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self._build_group_edls_btn = MaterialButton(
+            self._sb_groups,
+            text="Build Timeline EDL",
+            variant="filled",
+            height=34,
+            padx=10,
+            bg=M3["surface"],
+            command=self._build_group_edls_clicked,
+        )
+        self._build_group_edls_btn.pack(fill=tk.X, pady=(8, 0))
+        self._build_group_edls_btn.set_enabled(False)
+
         self._sb_contact = tk.Frame(self._sb_body, bg=M3["surface"])
         self._llm_progress_var = tk.StringVar(value="")
         self._llm_progress_label = tk.Label(
@@ -530,6 +573,7 @@ class OSVAgentEditApp:
         self._llm_progress_bar = MaterialProgressBar(self._sb_contact, height=3, bg=M3["surface"])
         self._storyboard_contact_sheet = ContactSheetView(self._sb_contact, get_dll_path=lambda: self.renderer.dll_path)
         self._storyboard_contact_sheet.pack(fill=tk.BOTH, expand=True)
+        # Kept as dead code per user request; removed from UI in favor of Storyline Group EDL workflow.
         self._add_contact_sheet_btn = MaterialButton(
             self._sb_contact,
             text="Add To Timeline",
@@ -539,7 +583,6 @@ class OSVAgentEditApp:
             bg=M3["surface"],
             command=self._add_contact_sheet_to_timeline,
         )
-        self._add_contact_sheet_btn.pack(fill=tk.X, padx=10, pady=(6, 10))
         self._add_contact_sheet_btn.set_enabled(False)
 
         # --- BOTTOM: TWO-TRACK TIMELINE (Clip Overview + EDL View) ---
@@ -824,9 +867,12 @@ class OSVAgentEditApp:
         src = self.project.sources[idx]
         self._active_storyboard_source_idx = idx
         self._sb_content.pack_forget()
+        self._sb_groups.pack_forget()
         self._sb_lock.pack_forget()
+        self._storyline_groups_visible = False
         self._sb_title_var.set(f"Contact Sheet for {src.clip_id or src.filename}")
         self._rm_edl_btn.pack_forget()
+        self._build_groups_btn.pack_forget()
         self._sb_back_btn.pack(side=tk.RIGHT)
         self._sb_contact.pack(fill=tk.BOTH, expand=True)
         if not self._llm_edl_running:
@@ -845,10 +891,14 @@ class OSVAgentEditApp:
             return
         self._active_storyboard_source_idx = None
         self._sb_contact.pack_forget()
+        self._sb_groups.pack_forget()
         self._sb_lock.pack_forget()
+        self._storyline_groups_visible = False
         self._sb_title_var.set("STORYBOARD")
         self._sb_back_btn.pack_forget()
         self._rm_edl_btn.pack(side=tk.RIGHT)
+        self._build_groups_btn.set_text("Storyline")
+        self._build_groups_btn.pack(side=tk.RIGHT, padx=(0, 4))
         self._sb_content.pack(fill=tk.BOTH, expand=True)
         self._update_storyline_buttons()
 
@@ -1308,9 +1358,9 @@ class OSVAgentEditApp:
     def _set_llm_progress(self, message: str) -> None:
         self._llm_progress_var.set(message)
         if not self._llm_progress_label.winfo_manager():
-            self._llm_progress_label.pack(fill=tk.X, padx=10, pady=(4, 0), before=self._add_contact_sheet_btn)
+            self._llm_progress_label.pack(fill=tk.X, padx=10, pady=(4, 0))
         if not self._llm_progress_bar.winfo_manager():
-            self._llm_progress_bar.pack(fill=tk.X, padx=10, pady=(3, 0), before=self._add_contact_sheet_btn)
+            self._llm_progress_bar.pack(fill=tk.X, padx=10, pady=(3, 0))
         if message.startswith("Pass 3: rendering preview"):
             self._llm_preview_issue = ""
             self._redraw_preview_canvas()
@@ -1526,6 +1576,413 @@ class OSVAgentEditApp:
         lower = message.lower()
         frac = 0.25 if "thumbnail" in lower else (0.65 if ("analyz" in lower or "triage" in lower or "assemble" in lower) else None)
         self.root.after(0, lambda msg=message, f=frac: self._set_storyline_progress(msg, fraction=f))
+
+    def _show_storyline_groups_panel(self) -> None:
+        self._active_storyboard_source_idx = None
+        self._sb_content.pack_forget()
+        self._sb_contact.pack_forget()
+        self._sb_lock.pack_forget()
+        self._storyline_groups_visible = True
+        self._sb_title_var.set("STORYLINE")
+        self._rm_edl_btn.pack_forget()
+        self._sb_back_btn.pack_forget()
+        self._build_groups_btn.pack_forget()
+        self._sb_back_btn.pack(side=tk.RIGHT)
+        self._build_groups_btn.set_text("Regenerate")
+        self._build_groups_btn.pack(side=tk.RIGHT, padx=(0, 4))
+        self._sb_groups.pack(fill=tk.BOTH, expand=True)
+        groups = self._storyline_groups_data or self.project.storyline_plan.get("time_groups") or []
+        busy = self._analyzing_sources or self._llm_edl_running or self._storyline_running or self._storyline_groups_running or self._build_group_edls_running
+        self._build_group_edls_btn.set_enabled(bool(groups) and not busy)
+        self._render_storyline_groups(groups)
+
+    def _render_storyline_groups(self, groups: list[dict[str, Any]]) -> None:
+        for child in self._groups_inner.winfo_children():
+            child.destroy()
+        self._storyline_group_photos.clear()
+        if not groups:
+            tk.Label(
+                self._groups_inner,
+                text="No storyline groups yet.",
+                bg=M3["surface_low"],
+                fg=M3["on_surface_muted"],
+                font=FONTS["caption"],
+                anchor=tk.W,
+            ).pack(fill=tk.X, padx=4, pady=8)
+            return
+
+        for grp in groups:
+            hdr_time = str(grp.get("header_time") or "Unknown Time")
+            loc = str(grp.get("location") or "").strip() or "…"
+            header_text = f"[{hdr_time} - {loc} ]"
+            grp_frame = tk.Frame(
+                self._groups_inner,
+                bg=M3["surface_container"],
+                highlightthickness=1,
+                highlightbackground=M3["outline_variant"],
+                padx=8,
+                pady=6,
+            )
+            grp_frame.pack(fill=tk.X, pady=(0, 8))
+            tk.Label(
+                grp_frame,
+                text=header_text,
+                bg=M3["surface_container"],
+                fg=M3["primary"],
+                font=FONTS["body_bold"],
+                anchor=tk.W,
+                justify=tk.LEFT,
+                wraplength=265,
+            ).pack(fill=tk.X, pady=(0, 4))
+
+            storyline_text = str(grp.get("storyline") or "").strip()
+            if storyline_text:
+                tk.Label(
+                    grp_frame,
+                    text=storyline_text,
+                    bg=M3["surface_container"],
+                    fg=M3["on_surface_muted"],
+                    font=("Segoe UI", 8, "italic"),
+                    anchor=tk.W,
+                    justify=tk.LEFT,
+                    wraplength=265,
+                ).pack(fill=tk.X, pady=(0, 6))
+
+            for clip_entry in grp.get("clips") or []:
+                row = tk.Frame(grp_frame, bg=M3["surface_container"], pady=3)
+                row.pack(fill=tk.X)
+
+                thumb_lbl = tk.Label(
+                    row,
+                    bg=M3["scrim"],
+                    width=96,
+                    height=54,
+                    bd=0,
+                    highlightthickness=1,
+                    highlightbackground=M3["outline_variant"],
+                )
+                thumb_lbl.pack(side=tk.LEFT, anchor=tk.N)
+
+                thumb_photo: ImageTk.PhotoImage | None = None
+                thumb_path_s = str(clip_entry.get("thumb_path") or "").strip()
+                src_fp = str(clip_entry.get("file_path") or "").lower()
+                if thumb_path_s and Path(thumb_path_s).is_file():
+                    try:
+                        with Image.open(thumb_path_s) as im:
+                            thumb_photo = ImageTk.PhotoImage(im.convert("RGB").resize((96, 54), Image.Resampling.BILINEAR))
+                    except Exception:
+                        thumb_photo = None
+                if thumb_photo is None and src_fp in self._thumb_images:
+                    try:
+                        thumb_photo = ImageTk.PhotoImage(self._thumb_images[src_fp].resize((96, 54), Image.Resampling.BILINEAR))
+                    except Exception:
+                        thumb_photo = None
+                if thumb_photo is not None:
+                    key = str(clip_entry.get("source_uid") or clip_entry.get("clip_id") or id(row))
+                    self._storyline_group_photos[key] = thumb_photo
+                    thumb_lbl.configure(image=thumb_photo)
+
+                text_col = tk.Frame(row, bg=M3["surface_container"])
+                text_col.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(8, 0))
+                event_text = str(clip_entry.get("event") or "").strip() or "…"
+                tk.Label(
+                    text_col,
+                    text=f"- {event_text}",
+                    bg=M3["surface_container"],
+                    fg=M3["on_surface"],
+                    font=FONTS["caption"],
+                    anchor=tk.NW,
+                    justify=tk.LEFT,
+                    wraplength=165,
+                ).pack(fill=tk.X)
+
+                landmarks = [str(x).strip() for x in (clip_entry.get("landmarks") or []) if str(x).strip()]
+                city_country = str(clip_entry.get("city_country") or "").strip()
+                meta_parts: list[str] = []
+                if landmarks:
+                    meta_parts.append(f"Landmarks: {', '.join(landmarks)}")
+                if city_country:
+                    meta_parts.append(city_country)
+                if meta_parts:
+                    tk.Label(
+                        text_col,
+                        text=" | ".join(meta_parts),
+                        bg=M3["surface_container"],
+                        fg=M3["on_surface_muted"],
+                        font=("Segoe UI", 8),
+                        anchor=tk.NW,
+                        justify=tk.LEFT,
+                        wraplength=165,
+                    ).pack(fill=tk.X, pady=(2, 0))
+
+        self._groups_canvas.update_idletasks()
+        self._groups_canvas.configure(scrollregion=self._groups_canvas.bbox("all"))
+
+    def _build_storyline_groups_clicked(self) -> None:
+        if self._analyzing_sources or self._llm_edl_running or self._storyline_running or self._storyline_groups_running:
+            return
+        if not self.project.sources:
+            messagebox.showinfo("No Clips", "Add source clips to the project first.")
+            return
+
+        project = self.project
+        sources = list(project.sources)
+        self._storyline_groups_running = True
+        self._build_groups_btn.set_enabled(False)
+        self._rm_edl_btn.set_enabled(False)
+        self._groups_progress_var.set(f"Grouping {len(sources)} clip(s) by 10-minute proximity…")
+        self._show_storyline_groups_panel()
+        self._global_status_var.set("Storyline Building: starting…")
+
+        thumb_dir = (
+            (project.path.parent / ".storyline_thumbs")
+            if project.path is not None
+            else (THUMB_CACHE_DIR / "storyline")
+        )
+        threading.Thread(
+            target=self._run_storyline_groups_worker,
+            args=(project, sources, thumb_dir),
+            daemon=True,
+        ).start()
+
+    def _run_storyline_groups_worker(
+        self,
+        project: ProjectDocument,
+        sources: list[SourceMediaItem],
+        thumb_dir: Path,
+    ) -> None:
+        groups: list[dict[str, Any]] | None = None
+        error: str | None = None
+        try:
+            from storyline_builder import build_storyline_groups
+
+            def _on_progress(msg: str) -> None:
+                if not self._analysis_stop:
+                    self.root.after(0, lambda m=msg: (self._groups_progress_var.set(m), self._global_status_var.set(m)))
+
+            def _on_groups_ready(initial_groups: list[dict[str, Any]]) -> None:
+                snap = [dict(g, clips=[dict(c) for c in g.get("clips") or []]) for g in initial_groups]
+                if not self._analysis_stop:
+                    self.root.after(0, lambda p=project, s=snap: self._update_storyline_groups_snapshot(p, s))
+
+            def _on_clip_done(group_id: str, source_uid: str, clip_entry: dict[str, Any]) -> None:
+                if not self._analysis_stop:
+                    self.root.after(0, lambda p=project, gid=group_id, uid=source_uid, ce=clip_entry: self._apply_storyline_group_clip(p, gid, uid, ce))
+
+            def _on_group_location(group_id: str, location: str) -> None:
+                if not self._analysis_stop:
+                    self.root.after(0, lambda p=project, gid=group_id, loc=location: self._apply_storyline_group_location(p, gid, loc))
+
+            with TemporaryDirectory(prefix="osv_storyline_groups_") as work_dir:
+                groups = build_storyline_groups(
+                    sources,
+                    work_dir,
+                    thumb_dir=thumb_dir,
+                    gap_minutes=10.0,
+                    sample_interval_sec=2.0,
+                    **self._project_llm_kwargs(project),
+                    on_progress=_on_progress,
+                    on_groups_ready=_on_groups_ready,
+                    on_clip_done=_on_clip_done,
+                    on_group_location=_on_group_location,
+                )
+        except Exception as exc:
+            error = str(exc)
+
+        if self._analysis_stop:
+            return
+        self.root.after(
+            0,
+            lambda p=project, g=groups, err=error: self._finish_storyline_groups_worker(p, g, err),
+        )
+
+    def _update_storyline_groups_snapshot(self, project: ProjectDocument, groups: list[dict[str, Any]]) -> None:
+        if self.project is not project:
+            return
+        self._storyline_groups_data = groups
+        if self._storyline_groups_visible:
+            self._render_storyline_groups(groups)
+
+    def _apply_storyline_group_clip(
+        self,
+        project: ProjectDocument,
+        group_id: str,
+        source_uid: str,
+        clip_entry: dict[str, Any],
+    ) -> None:
+        if self.project is not project:
+            return
+        for grp in self._storyline_groups_data:
+            if grp.get("group_id") == group_id:
+                for i, existing in enumerate(grp.get("clips") or []):
+                    if existing.get("source_uid") == source_uid:
+                        grp["clips"][i] = clip_entry
+                        break
+                break
+        if self._storyline_groups_visible:
+            self._render_storyline_groups(self._storyline_groups_data)
+
+    def _apply_storyline_group_location(
+        self,
+        project: ProjectDocument,
+        group_id: str,
+        location: str,
+    ) -> None:
+        if self.project is not project:
+            return
+        for grp in self._storyline_groups_data:
+            if grp.get("group_id") == group_id:
+                grp["location"] = location
+                break
+        if self._storyline_groups_visible:
+            self._render_storyline_groups(self._storyline_groups_data)
+
+    def _finish_storyline_groups_worker(
+        self,
+        project: ProjectDocument,
+        groups: list[dict[str, Any]] | None,
+        error: str | None,
+    ) -> None:
+        self._storyline_groups_running = False
+        self._build_groups_btn.set_enabled(not self._analyzing_sources and not self._llm_edl_running and not self._storyline_running)
+        self._rm_edl_btn.set_enabled(not self._analyzing_sources and not self._llm_edl_running and not self._storyline_running)
+        if self.project is not project:
+            return
+        if error or groups is None:
+            msg = f"Storyline Building failed: {error or 'Unknown error.'}"
+            self._groups_progress_var.set(msg)
+            self._global_status_var.set(msg)
+            return
+
+        self._storyline_groups_data = groups
+        plan = dict(project.storyline_plan or {})
+        plan["time_groups"] = groups
+        project.storyline_plan = plan
+        self._save_project_quietly()
+        if self._storyline_groups_visible:
+            self._render_storyline_groups(groups)
+        self._build_group_edls_btn.set_enabled(bool(groups))
+        self._groups_progress_var.set(f"Done: {len(groups)} group(s), {sum(len(g.get('clips') or []) for g in groups)} clip(s).")
+        self._global_status_var.set("Storyline Building complete.")
+
+    def _build_group_edls_clicked(self) -> None:
+        if (
+            self._analyzing_sources
+            or self._llm_edl_running
+            or self._storyline_running
+            or self._storyline_groups_running
+            or self._build_group_edls_running
+        ):
+            return
+        groups = self._storyline_groups_data or self.project.storyline_plan.get("time_groups") or []
+        if not groups:
+            messagebox.showinfo("No Storyline Groups", "Run Storyline first to build time groups.")
+            return
+        if self.project.edls:
+            ok = messagebox.askyesno(
+                "Replace Timeline?",
+                f"Judging storyline groups will replace the {len(self.project.edls)} existing EDL(s) on the timeline.\n\nContinue?",
+            )
+            if not ok:
+                return
+
+        project = self.project
+        sources = list(project.sources)
+        self._build_group_edls_running = True
+        self._build_group_edls_btn.set_enabled(False)
+        self._build_groups_btn.set_enabled(False)
+        self._rm_edl_btn.set_enabled(False)
+        self._groups_progress_var.set(f"Drafting storylines & judging sections for {len(groups)} group(s)…")
+        self._global_status_var.set("Storyline EDL Judge: starting…")
+
+        threading.Thread(
+            target=self._run_group_edls_worker,
+            args=(project, groups, sources),
+            daemon=True,
+        ).start()
+
+    def _run_group_edls_worker(
+        self,
+        project: ProjectDocument,
+        groups: list[dict[str, Any]],
+        sources: list[SourceMediaItem],
+    ) -> None:
+        updated_groups: list[dict[str, Any]] | None = None
+        edl_docs: list[EDLDocument] = []
+        error: str | None = None
+        try:
+            from storyline_builder import build_group_edls_from_storyline
+
+            def _on_progress(msg: str) -> None:
+                if not self._analysis_stop:
+                    self.root.after(0, lambda m=msg: (self._groups_progress_var.set(m), self._global_status_var.set(m)))
+
+            def _on_group_storyline(group_id: str, storyline: str) -> None:
+                if not self._analysis_stop:
+                    self.root.after(0, lambda p=project, gid=group_id, st=storyline: self._apply_group_storyline(p, gid, st))
+
+            updated_groups, edl_docs = build_group_edls_from_storyline(
+                groups,
+                sources,
+                **self._project_llm_kwargs(project),
+                on_progress=_on_progress,
+                on_group_storyline=_on_group_storyline,
+            )
+        except Exception as exc:
+            error = str(exc)
+
+        if self._analysis_stop:
+            return
+        self.root.after(
+            0,
+            lambda p=project, ug=updated_groups, edls=edl_docs, err=error: self._finish_group_edls_worker(p, ug, edls, err),
+        )
+
+    def _apply_group_storyline(self, project: ProjectDocument, group_id: str, storyline: str) -> None:
+        if self.project is not project:
+            return
+        for grp in self._storyline_groups_data:
+            if grp.get("group_id") == group_id:
+                grp["storyline"] = storyline
+                break
+        if self._storyline_groups_visible:
+            self._render_storyline_groups(self._storyline_groups_data)
+
+    def _finish_group_edls_worker(
+        self,
+        project: ProjectDocument,
+        updated_groups: list[dict[str, Any]] | None,
+        edl_docs: list[EDLDocument],
+        error: str | None,
+    ) -> None:
+        self._build_group_edls_running = False
+        busy = self._analyzing_sources or self._llm_edl_running or self._storyline_running or self._storyline_groups_running
+        self._build_groups_btn.set_enabled(not busy)
+        self._rm_edl_btn.set_enabled(not busy)
+        self._build_group_edls_btn.set_enabled(not busy and bool(updated_groups or self._storyline_groups_data))
+        if self.project is not project:
+            return
+        if error or updated_groups is None:
+            msg = f"EDL Judge failed: {error or 'Unknown error.'}"
+            self._groups_progress_var.set(msg)
+            self._global_status_var.set(msg)
+            return
+
+        self._storyline_groups_data = updated_groups
+        plan = dict(project.storyline_plan or {})
+        plan["time_groups"] = updated_groups
+        project.storyline_plan = plan
+        project.edls = edl_docs
+        self.selected_edl_idx = 0 if edl_docs else -1
+        self.selected_sec_idx = 0 if (edl_docs and edl_docs[0].segments) else -1
+        self._save_project_quietly()
+        self._refresh_tree()
+        self._draw_timeline()
+        if self._storyline_groups_visible:
+            self._render_storyline_groups(updated_groups)
+        total_segs = sum(len(d.segments) for d in edl_docs)
+        self._groups_progress_var.set(f"Timeline EDL built: {len(edl_docs)} group EDL(s), {total_segs} included section(s).")
+        self._global_status_var.set(f"Built {len(edl_docs)} group EDL(s) from storyline groups.")
 
     def _build_storyline_clicked(self) -> None:
         if self._analyzing_sources or self._llm_edl_running or self._storyline_running:
