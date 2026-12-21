@@ -228,6 +228,18 @@ class DualTrackTimeline(tk.Frame):
             self._top_boxes.append((x0, x1, edl_idx))
 
             color = TIMELINE_PALETTES[edl_idx % len(TIMELINE_PALETTES)][0]
+            raw_doc = doc.raw if isinstance(doc.raw, dict) else {}
+            sl_meta = raw_doc.get("storyline") if isinstance(raw_doc.get("storyline"), dict) else {}
+            is_draft = doc.schema_kind == "storyline_clip" and not doc.segments
+            sl_status = str(sl_meta.get("status") or "pending_edl") if is_draft else ""
+            if is_draft:
+                if sl_status == "generating_edl":
+                    color = M3["warning"]
+                elif sl_status == "error":
+                    color = M3["error"]
+                else:
+                    color = M3["primary"]
+
             is_sel = edl_idx == self._selected_edl_idx
             is_dragging = self._drag_edl_moved and edl_idx == self._drag_edl_idx
             fill = M3["surface_highest"] if is_dragging else M3["surface_low"]
@@ -245,6 +257,8 @@ class DualTrackTimeline(tk.Frame):
                 label = f"{label[:14]}..."
             text_x = x0 + TOP_THUMB_SIZE[0] + 16
             first_source = next((seg.source_path for seg in doc.segments if seg.source_path), "")
+            if not first_source:
+                first_source = str(raw_doc.get("source_path") or "")
             thumbnail = self._get_thumbnail(first_source) if first_source else None
             if thumbnail is None:
                 thumb_x0, thumb_y0 = x0 + 7, y0 + 8
@@ -260,6 +274,18 @@ class DualTrackTimeline(tk.Frame):
                     self._top_photo_cache[first_source.lower()] = photo
                 c.create_image(x0 + 7, y0 + 8, image=photo, anchor=tk.NW)
 
+            if is_draft:
+                role = str(sl_meta.get("story_role") or "clip").upper()
+                est_dur = float(raw_doc.get("estimated_duration_sec") or 0.0)
+                if sl_status == "generating_edl":
+                    subtitle = f"{role} · Generating…"
+                elif sl_status == "error":
+                    subtitle = f"{role} · EDL error"
+                else:
+                    subtitle = f"{role} · Draft (~{est_dur:.0f}s)"
+            else:
+                subtitle = f"{doc.total_duration_sec:.1f}s · {len(doc.segments)} slice(s)"
+
             c.create_text(
                 text_x, y0 + 15,
                 text=label,
@@ -269,7 +295,7 @@ class DualTrackTimeline(tk.Frame):
             )
             c.create_text(
                 text_x, y0 + 44,
-                text=f"{doc.total_duration_sec:.1f}s · {len(doc.segments)} slice(s)",
+                text=subtitle,
                 anchor=tk.W,
                 fill=M3["on_surface_muted"],
                 font=FONTS["mono_sm"],
@@ -374,13 +400,31 @@ class DualTrackTimeline(tk.Frame):
         )
 
         if total <= 0 or not doc.segments:
+            raw_doc = doc.raw if isinstance(doc.raw, dict) else {}
+            sl_meta = raw_doc.get("storyline") if isinstance(raw_doc.get("storyline"), dict) else {}
             c.configure(scrollregion=(0, 0, w, h))
+            if doc.schema_kind == "storyline_clip":
+                role = str(sl_meta.get("story_role") or "clip").upper()
+                score = sl_meta.get("story_score", "")
+                reason = str(sl_meta.get("story_reason") or "").strip()
+                err = str(sl_meta.get("error_text") or "").strip()
+                header = f"{role} (score {score}/10)" if score != "" else role
+                if err:
+                    msg = f"{header} — EDL error: {err}"
+                elif reason:
+                    msg = f"{header} — {reason}\nDraft clip: click 'Generate EDL' in Storyboard to run per-clip EDL & 360° reframe."
+                else:
+                    msg = f"{header}\nDraft clip: click 'Generate EDL' in Storyboard to run per-clip EDL & 360° reframe."
+            else:
+                msg = "This clip has no EDL slices."
             c.create_text(
                 w // 2,
                 h // 2,
-                text="This clip has no EDL slices.",
+                text=msg,
                 fill=M3["on_surface_dim"],
                 font=FONTS["caption"],
+                justify=tk.CENTER,
+                width=max(200, w - 40),
             )
             return
 

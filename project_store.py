@@ -56,6 +56,7 @@ class ProjectDocument:
     working_folder: str = ""
     edls: list[EDLDocument] = field(default_factory=list)
     sources: list[SourceMediaItem] = field(default_factory=list)
+    storyline_plan: dict[str, Any] = field(default_factory=dict)
 
     @property
     def total_duration_sec(self) -> float:
@@ -221,6 +222,7 @@ def save_project(project: ProjectDocument, db_path: str | Path) -> Path:
                 ("name", project.name or target.stem),
                 ("schema_version", SCHEMA_VERSION),
                 ("working_folder", project.working_folder or ""),
+                ("storyline_plan_json", json.dumps(project.storyline_plan or {}, ensure_ascii=False)),
                 ("updated_at", datetime.now(timezone.utc).isoformat()),
             ]
             con.executemany("INSERT INTO project_meta (key, value) VALUES (?, ?)", meta_rows)
@@ -458,12 +460,20 @@ def load_project(db_path: str | Path) -> ProjectDocument:
             )
         )
 
+    try:
+        storyline_plan = json.loads(meta.get("storyline_plan_json") or "{}")
+    except Exception:
+        storyline_plan = {}
+    if not isinstance(storyline_plan, dict):
+        storyline_plan = {}
+
     return ProjectDocument(
         name=meta.get("name") or target.stem,
         path=target,
         working_folder=meta.get("working_folder") or "",
         edls=edls,
         sources=sources,
+        storyline_plan=storyline_plan,
     )
 
 

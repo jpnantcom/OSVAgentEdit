@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 import threading
 import time
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 from typing import TYPE_CHECKING, Any
 
 from PIL import Image, ImageTk
@@ -229,6 +229,7 @@ class OSVAgentEditApp:
 
         self._analyzing_sources = False
         self._llm_edl_running = False
+        self._storyline_running = False
         self._llm_edl_project: ProjectDocument | None = None
         self._llm_edl_source_path: str | None = None
         self._llm_edl_draft_id: str | None = None
@@ -459,6 +460,56 @@ class OSVAgentEditApp:
         self.details_text = tk.Text(self._sb_content, height=7, wrap=tk.WORD, bg=M3["surface_low"], fg=M3["on_surface"], borderwidth=0, highlightthickness=1, highlightbackground=M3["outline_variant"], font=FONTS["caption"], padx=10, pady=8, state=tk.DISABLED)
         self.details_text.pack(fill=tk.X)
 
+        self._storyline_progress_var = tk.StringVar(value="")
+        self._storyline_progress_label = tk.Label(
+            self._sb_content,
+            textvariable=self._storyline_progress_var,
+            bg=M3["surface"],
+            fg=M3["primary"],
+            font=FONTS["caption"],
+            anchor=tk.W,
+            justify=tk.LEFT,
+            wraplength=290,
+        )
+        self._storyline_progress_bar = MaterialProgressBar(self._sb_content, height=3, bg=M3["surface"])
+
+        sl_btns = tk.Frame(self._sb_content, bg=M3["surface"])
+        sl_btns.pack(fill=tk.X, pady=(8, 0))
+        self._build_storyline_btn = MaterialButton(
+            sl_btns,
+            text="Build Storyline",
+            variant="filled",
+            height=32,
+            padx=10,
+            bg=M3["surface"],
+            command=self._build_storyline_clicked,
+        )
+        self._build_storyline_btn.pack(fill=tk.X, pady=(0, 4))
+        draft_row = tk.Frame(sl_btns, bg=M3["surface"])
+        draft_row.pack(fill=tk.X)
+        self._gen_draft_edl_btn = MaterialButton(
+            draft_row,
+            text="Generate EDL",
+            variant="tonal",
+            height=28,
+            padx=8,
+            bg=M3["surface"],
+            command=self._generate_selected_draft_edl,
+        )
+        self._gen_draft_edl_btn.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+        self._gen_all_drafts_btn = MaterialButton(
+            draft_row,
+            text="Generate All Drafts",
+            variant="outlined",
+            height=28,
+            padx=8,
+            bg=M3["surface"],
+            command=self._generate_all_drafts_clicked,
+        )
+        self._gen_all_drafts_btn.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self._gen_draft_edl_btn.set_enabled(False)
+        self._gen_all_drafts_btn.set_enabled(False)
+
         self._sb_lock = tk.Frame(self._sb_body, bg=M3["surface"], padx=24, pady=24)
         tk.Label(self._sb_lock, text="Analyzing Sources", bg=M3["surface"], fg=M3["on_surface"], font=FONTS["title"]).pack(pady=(60, 6))
         self._sb_lock_msg = tk.Label(self._sb_lock, text="Storyboard unlocks once every clip finishes analysis.", bg=M3["surface"], fg=M3["on_surface_muted"], font=FONTS["caption"], wraplength=240, justify=tk.CENTER)
@@ -668,7 +719,7 @@ class OSVAgentEditApp:
         self._analyzing_sources = blocked
         self._select_folder_btn.set_enabled(not blocked)
         self._reanalyze_btn.set_enabled(not blocked)
-        self._rm_edl_btn.set_enabled(not blocked and not self._llm_edl_running)
+        self._rm_edl_btn.set_enabled(not blocked and not self._llm_edl_running and not self._storyline_running)
         if blocked:
             self._sb_content.pack_forget()
             self._sb_contact.pack_forget()
@@ -679,6 +730,7 @@ class OSVAgentEditApp:
                 self._show_storyboard_contact_sheet(self._active_storyboard_source_idx)
             else:
                 self._show_global_storyboard()
+        self._update_storyline_buttons()
         self._draw_timeline()
         self._redraw_preview_canvas()
 
@@ -798,6 +850,7 @@ class OSVAgentEditApp:
         self._sb_back_btn.pack_forget()
         self._rm_edl_btn.pack(side=tk.RIGHT)
         self._sb_content.pack(fill=tk.BOTH, expand=True)
+        self._update_storyline_buttons()
 
     def _reanalyze_selected_source(self) -> None:
         if self._analyzing_sources:
@@ -1042,7 +1095,7 @@ class OSVAgentEditApp:
 
     def _add_contact_sheet_to_timeline(self) -> None:
         idx = self._active_storyboard_source_idx
-        if self._analyzing_sources or self._llm_edl_running or idx is None or not (0 <= idx < len(self.project.sources)):
+        if self._analyzing_sources or self._llm_edl_running or self._storyline_running or idx is None or not (0 <= idx < len(self.project.sources)):
             return
         src = self.project.sources[idx]
         if not (src.contact_card or {}).get("events"):
@@ -1104,7 +1157,28 @@ class OSVAgentEditApp:
         if pass1_complete:
             self._set_llm_progress("Pass 1 complete — draft shown in the timeline.")
 
-    def _upsert_llm_draft(self, project: ProjectDocument, doc: EDLDocument) -> int | None:
+    def _find_storyline_draft_idx(self, project: ProjectDocument, source_path: str | None) -> int | None:
+        if not source_path:
+            return None
+        try:
+            target = str(Path(source_path).resolve()).lower()
+        except Exception:
+            target = source_path.lower()
+        for idx, existing in enumerate(project.edls):
+            if existing.schema_kind != "storyline_clip":
+                continue
+            raw_src = str((existing.raw or {}).get("source_path") or (existing.path or ""))
+            if not raw_src:
+                continue
+            try:
+                cand = str(Path(raw_src).resolve()).lower()
+            except Exception:
+                cand = raw_src.lower()
+            if cand == target:
+                return idx
+        return None
+
+    def _upsert_llm_draft(self, project: ProjectDocument, doc: EDLDocument, *, finalize: bool = False) -> int | None:
         if self.project is not project or not doc.segments:
             return None
 
@@ -1112,6 +1186,10 @@ class OSVAgentEditApp:
             (idx for idx, existing in enumerate(project.edls) if existing.edl_id == self._llm_edl_draft_id),
             None,
         ) if self._llm_edl_draft_id else None
+        if draft_idx is None:
+            src_hint = self._llm_edl_source_path or next((s.source_path for s in doc.segments if s.source_path), "")
+            draft_idx = self._find_storyline_draft_idx(project, src_hint)
+
         old_doc = project.edls[draft_idx] if draft_idx is not None else None
         old_segment_id: str | None = None
         old_local_sec = 0.0
@@ -1130,8 +1208,22 @@ class OSVAgentEditApp:
             draft_idx = len(project.edls) - 1
             self._llm_edl_draft_id = doc.edl_id
         else:
-            doc.edl_id = project.edls[draft_idx].edl_id
+            prev_doc = project.edls[draft_idx]
+            doc.edl_id = prev_doc.edl_id
+            if isinstance(prev_doc.raw, dict) and isinstance(prev_doc.raw.get("storyline"), dict):
+                sl_copy = dict(prev_doc.raw["storyline"])
+                sl_copy["status"] = "edl_ready" if finalize else "generating_edl"
+                sl_copy["error_text"] = ""
+                doc.raw = dict(doc.raw or {})
+                doc.raw["storyline"] = sl_copy
+                for k in ("source_uid", "source_path", "estimated_duration_sec"):
+                    if prev_doc.raw.get(k) is not None and k not in doc.raw:
+                        doc.raw[k] = prev_doc.raw[k]
+                doc.schema_kind = "edl" if finalize else prev_doc.schema_kind
+                if not doc.path and prev_doc.path:
+                    doc.path = prev_doc.path
             project.edls[draft_idx] = doc
+            self._llm_edl_draft_id = doc.edl_id
 
         new_sec_idx = next(
             (idx for idx, seg in enumerate(doc.segments) if seg.id == old_segment_id),
@@ -1288,9 +1380,10 @@ class OSVAgentEditApp:
             else []
         )
         self._add_contact_sheet_btn.set_enabled(bool(active_events) and not self._analyzing_sources)
-        self._rm_edl_btn.set_enabled(not self._analyzing_sources)
+        self._rm_edl_btn.set_enabled(not self._analyzing_sources and not self._storyline_running)
         for button in self._timeline_transport_buttons:
-            button.set_enabled(not self._analyzing_sources)
+            button.set_enabled(not self._analyzing_sources and not self._storyline_running)
+        self._update_storyline_buttons()
         self._draw_timeline()
         if self.project is not project:
             self._llm_edl_project = None
@@ -1307,7 +1400,7 @@ class OSVAgentEditApp:
             self._set_llm_progress(f"LLM analysis failed: {error or 'The LLM returned no EDL.'}")
             return
 
-        edl_idx = self._upsert_llm_draft(project, doc)
+        edl_idx = self._upsert_llm_draft(project, doc, finalize=True)
         if edl_idx is None:
             self._add_contact_sheet_btn.set_text("Retry")
             self._set_llm_progress("LLM analysis returned an empty EDL.")
@@ -1330,8 +1423,359 @@ class OSVAgentEditApp:
         self._llm_edl_source_path = None
         self._llm_edl_draft_id = None
 
+    def _set_details_text(self, text: str) -> None:
+        self.details_text.configure(state=tk.NORMAL)
+        self.details_text.delete("1.0", tk.END)
+        self.details_text.insert("1.0", text)
+        self.details_text.configure(state=tk.DISABLED)
+
+    def _show_storyline_draft_details(self, doc: EDLDocument) -> None:
+        raw_doc = doc.raw if isinstance(doc.raw, dict) else {}
+        sl_meta = raw_doc.get("storyline") if isinstance(raw_doc.get("storyline"), dict) else {}
+        lines = [
+            f"Clip: {doc.name}",
+            f"Role: {str(sl_meta.get('story_role') or 'clip').upper()}  |  Score: {sl_meta.get('story_score', '?')}/10",
+            f"Status: {sl_meta.get('status') or 'pending_edl'}",
+        ]
+        est = raw_doc.get("estimated_duration_sec")
+        if est is not None:
+            lines.append(f"Source duration: {float(est):.1f}s")
+        if sl_meta.get("visual_summary"):
+            lines.append(f"Visual: {sl_meta['visual_summary']}")
+        if sl_meta.get("story_reason"):
+            lines.append(f"Reason: {sl_meta['story_reason']}")
+        if sl_meta.get("error_text"):
+            lines.append(f"Error: {sl_meta['error_text']}")
+        self._set_details_text("\n".join(lines))
+
+    def _find_source_for_edl(self, project: ProjectDocument, doc: EDLDocument) -> SourceMediaItem | None:
+        raw_doc = doc.raw if isinstance(doc.raw, dict) else {}
+        uid = str(raw_doc.get("source_uid") or "")
+        if uid:
+            for src in project.sources:
+                if src.source_uid == uid:
+                    return src
+        raw_path = str(raw_doc.get("source_path") or (doc.path or ""))
+        if not raw_path:
+            return None
+        try:
+            target = str(Path(raw_path).resolve()).lower()
+        except Exception:
+            target = raw_path.lower()
+        for src in project.sources:
+            try:
+                cand = str(Path(src.file_path).resolve()).lower()
+            except Exception:
+                cand = src.file_path.lower()
+            if cand == target:
+                return src
+        return None
+
+    def _update_storyline_buttons(self) -> None:
+        if not hasattr(self, "_build_storyline_btn"):
+            return
+        busy = self._analyzing_sources or self._llm_edl_running or self._storyline_running
+        has_ready = any(s.status in ("ready", "ready_warn") for s in self.project.sources)
+        self._build_storyline_btn.set_enabled(has_ready and not busy)
+
+        has_draft_sel = False
+        if 0 <= self.selected_edl_idx < len(self.project.edls):
+            d = self.project.edls[self.selected_edl_idx]
+            has_draft_sel = d.schema_kind == "storyline_clip" and not d.segments
+        self._gen_draft_edl_btn.set_enabled(has_draft_sel and not busy)
+
+        has_any_draft = any(d.schema_kind == "storyline_clip" and not d.segments for d in self.project.edls)
+        self._gen_all_drafts_btn.set_enabled(has_any_draft and not busy)
+
+    def _set_storyline_progress(self, message: str, fraction: float | None = None, color: str | None = None) -> None:
+        self._storyline_progress_var.set(message)
+        if message:
+            if not self._storyline_progress_label.winfo_manager():
+                self._storyline_progress_label.pack(fill=tk.X, pady=(6, 0))
+            if not self._storyline_progress_bar.winfo_manager():
+                self._storyline_progress_bar.pack(fill=tk.X, pady=(3, 0))
+            bar_color = color or (
+                M3["success"] if "complete" in message.lower()
+                else (M3["error"] if "failed" in message.lower() else M3["primary"])
+            )
+            self._storyline_progress_label.configure(fg=bar_color)
+            if fraction is not None:
+                self._storyline_progress_bar.set_progress(max(0.0, min(1.0, fraction)), bar_color)
+        else:
+            self._storyline_progress_label.pack_forget()
+            self._storyline_progress_bar.pack_forget()
+        self._global_status_var.set(message)
+
+    def _queue_storyline_progress(self, message: str) -> None:
+        if self._analysis_stop:
+            return
+        lower = message.lower()
+        frac = 0.25 if "thumbnail" in lower else (0.65 if ("analyz" in lower or "triage" in lower or "assemble" in lower) else None)
+        self.root.after(0, lambda msg=message, f=frac: self._set_storyline_progress(msg, fraction=f))
+
+    def _build_storyline_clicked(self) -> None:
+        if self._analyzing_sources or self._llm_edl_running or self._storyline_running:
+            return
+        ready_count = sum(1 for s in self.project.sources if s.status in ("ready", "ready_warn"))
+        if ready_count == 0:
+            messagebox.showerror("Cannot Build Storyline", "Analyze at least one source clip first.")
+            return
+        if self.project.edls:
+            ok = messagebox.askyesno(
+                "Replace Timeline?",
+                f"Building a new storyline will replace the {len(self.project.edls)} existing item(s) on the top timeline track.\n\nContinue?",
+            )
+            if not ok:
+                return
+        goal = simpledialog.askstring(
+            "Storyline Goal (Optional)",
+            "Optional editorial goal (leave blank for best natural story):",
+            parent=self.root,
+        )
+        if goal is None:
+            return
+
+        project = self.project
+        self._storyline_running = True
+        self._build_storyline_btn.set_text("Building…")
+        self._rm_edl_btn.set_enabled(False)
+        self._update_storyline_buttons()
+        self._set_storyline_progress(f"Storyline: starting on {ready_count} analyzed clip(s)…", fraction=0.05)
+        self._draw_timeline()
+        threading.Thread(
+            target=self._run_storyline_worker,
+            args=(project, list(project.sources), goal.strip()),
+            daemon=True,
+        ).start()
+
+    def _run_storyline_worker(self, project: ProjectDocument, sources: list[SourceMediaItem], user_goal: str) -> None:
+        plan: dict[str, Any] | None = None
+        drafts: list[EDLDocument] = []
+        error: str | None = None
+        try:
+            from storyline_agent import build_storyline
+
+            with TemporaryDirectory(prefix="osv_agent_edit_storyline_") as work_dir:
+                plan, drafts, _meta = build_storyline(
+                    sources,
+                    work_dir,
+                    user_goal=user_goal,
+                    on_progress=self._queue_storyline_progress,
+                )
+        except Exception as exc:
+            error = str(exc)
+        if self._analysis_stop:
+            return
+        self.root.after(
+            0,
+            lambda target=project, res_plan=plan, res_drafts=drafts, err=error: self._finish_storyline_worker(
+                target, res_plan, res_drafts, err
+            ),
+        )
+
+    def _finish_storyline_worker(
+        self,
+        project: ProjectDocument,
+        plan: dict[str, Any] | None,
+        drafts: list[EDLDocument],
+        error: str | None,
+    ) -> None:
+        self._storyline_running = False
+        self._build_storyline_btn.set_text("Build Storyline")
+        self._rm_edl_btn.set_enabled(not self._analyzing_sources and not self._llm_edl_running)
+        if self.project is not project:
+            self._update_storyline_buttons()
+            self._draw_timeline()
+            return
+        if error or plan is None:
+            self._set_storyline_progress(f"Storyline failed: {error or 'No plan returned.'}", fraction=1.0, color=M3["error"])
+            self._update_storyline_buttons()
+            self._draw_timeline()
+            return
+
+        project.storyline_plan = plan
+        n_sel = len(drafts)
+        n_exc = len(plan.get("excluded_clips") or [])
+        if n_sel == 0:
+            self._set_storyline_progress(
+                f"Storyline complete: 0 clips selected ({n_exc} excluded). Existing timeline unchanged.",
+                fraction=1.0,
+                color=M3["warning"],
+            )
+            self._set_details_text(plan.get("story_arc") or "No clips were selected.")
+            self._update_storyline_buttons()
+            self._draw_timeline()
+            return
+
+        project.edls = drafts
+        self.selected_edl_idx = 0
+        self.selected_sec_idx = -1
+        self.playhead_sec = 0.0
+        self._show_global_storyboard()
+        self._rebuild_storyboard_tree()
+        self._show_storyline_draft_details(drafts[0])
+        self._draw_timeline()
+        self._update_project_header()
+        arc = str(plan.get("story_arc") or "").strip()
+        msg = f"Storyline complete — {n_sel} selected, {n_exc} excluded."
+        self._set_storyline_progress(msg, fraction=1.0, color=M3["success"])
+        if arc:
+            self._set_details_text(f"Story Arc:\n{arc}\n\nSelected: {n_sel}  |  Excluded: {n_exc}")
+        if self.project.path is not None:
+            try:
+                save_project(self.project, self.project.path)
+                self._mark_saved()
+            except Exception as exc:
+                messagebox.showerror("Save failed", str(exc))
+        self._update_storyline_buttons()
+
+    def _generate_selected_draft_edl(self) -> None:
+        if self._analyzing_sources or self._llm_edl_running or self._storyline_running:
+            return
+        if not (0 <= self.selected_edl_idx < len(self.project.edls)):
+            return
+        doc = self.project.edls[self.selected_edl_idx]
+        if doc.schema_kind != "storyline_clip" or doc.segments:
+            return
+        src = self._find_source_for_edl(self.project, doc)
+        if src is None or not (src.contact_card or {}).get("events"):
+            messagebox.showerror("Cannot Generate EDL", "Source Contact Sheet is missing or has no events.")
+            return
+        self._llm_edl_running = True
+        self._llm_edl_project = self.project
+        self._llm_edl_source_path = src.file_path
+        self._llm_edl_draft_id = doc.edl_id
+        doc.raw.setdefault("storyline", {})["status"] = "generating_edl"
+        self._rm_edl_btn.set_enabled(False)
+        self._update_storyline_buttons()
+        self._set_storyline_progress(f"Generating EDL for {doc.name}…", fraction=0.15)
+        self._draw_timeline()
+        threading.Thread(
+            target=self._generate_contact_sheet_edl,
+            args=(self.project, src.file_path, dict(src.contact_card)),
+            daemon=True,
+        ).start()
+
+    def _generate_all_drafts_clicked(self) -> None:
+        if self._analyzing_sources or self._llm_edl_running or self._storyline_running:
+            return
+        draft_ids = [
+            d.edl_id
+            for d in self.project.edls
+            if d.schema_kind == "storyline_clip" and not d.segments and d.edl_id
+        ]
+        if not draft_ids:
+            return
+        project = self.project
+        self._storyline_running = True
+        self._rm_edl_btn.set_enabled(False)
+        self._update_storyline_buttons()
+        self._set_storyline_progress(f"Batch EDL: 0/{len(draft_ids)} complete…", fraction=0.05)
+        self._draw_timeline()
+        threading.Thread(
+            target=self._run_batch_draft_edls,
+            args=(project, draft_ids),
+            daemon=True,
+        ).start()
+
+    def _run_batch_draft_edls(self, project: ProjectDocument, draft_ids: list[str]) -> None:
+        from llm_edl import generate_edl_2pass
+
+        completed = 0
+        failed = 0
+        total = len(draft_ids)
+        for idx, edl_id in enumerate(draft_ids, start=1):
+            if self._analysis_stop or self.project is not project:
+                return
+            doc_idx = next((i for i, d in enumerate(project.edls) if d.edl_id == edl_id), None)
+            if doc_idx is None:
+                continue
+            prev_doc = project.edls[doc_idx]
+            src = self._find_source_for_edl(project, prev_doc)
+            if src is None or not (src.contact_card or {}).get("events"):
+                prev_doc.raw.setdefault("storyline", {})["status"] = "error"
+                prev_doc.raw["storyline"]["error_text"] = "Missing Contact Sheet events"
+                failed += 1
+                self.root.after(0, lambda: (self._rebuild_storyboard_tree(), self._draw_timeline()))
+                continue
+
+            prev_doc.raw.setdefault("storyline", {})["status"] = "generating_edl"
+            prev_doc.raw["storyline"]["error_text"] = ""
+            frac = (idx - 0.5) / max(1, total)
+            self.root.after(
+                0,
+                lambda i=idx, t=total, n=prev_doc.name, f=frac: (
+                    self._set_storyline_progress(f"Batch EDL ({i}/{t}): {n}…", fraction=f),
+                    self._rebuild_storyboard_tree(),
+                    self._draw_timeline(),
+                ),
+            )
+            try:
+                with TemporaryDirectory(prefix="osv_agent_edit_batch_llm_") as work_dir:
+                    new_doc, _meta = generate_edl_2pass(
+                        src.file_path,
+                        dict(src.contact_card),
+                        work_dir,
+                        refine_iters=1,
+                        on_progress=lambda m, i=idx, t=total: self.root.after(
+                            0, lambda msg=m, ii=i, tt=t: self._set_storyline_progress(f"Batch ({ii}/{tt}): {msg}")
+                        ),
+                    )
+                if not new_doc.segments:
+                    raise RuntimeError("No valid EDL segments returned.")
+                new_doc.edl_id = prev_doc.edl_id
+                sl_copy = dict(prev_doc.raw.get("storyline") or {})
+                sl_copy["status"] = "edl_ready"
+                sl_copy["error_text"] = ""
+                new_doc.raw = dict(new_doc.raw or {})
+                new_doc.raw["storyline"] = sl_copy
+                for k in ("source_uid", "source_path", "estimated_duration_sec"):
+                    if prev_doc.raw.get(k) is not None and k not in new_doc.raw:
+                        new_doc.raw[k] = prev_doc.raw[k]
+                new_doc.schema_kind = "edl"
+                if not new_doc.path and prev_doc.path:
+                    new_doc.path = prev_doc.path
+                project.edls[doc_idx] = new_doc
+                completed += 1
+                if project.path is not None:
+                    try:
+                        save_project(project, project.path)
+                    except Exception:
+                        pass
+            except Exception as exc:
+                prev_doc.raw.setdefault("storyline", {})["status"] = "error"
+                prev_doc.raw["storyline"]["error_text"] = str(exc)
+                failed += 1
+            self.root.after(0, lambda: (self._rebuild_storyboard_tree(), self._draw_timeline(), self._update_project_header()))
+
+        if not self._analysis_stop:
+            self.root.after(
+                0,
+                lambda target=project, ok=completed, err=failed: self._finish_batch_draft_edls(target, ok, err),
+            )
+
+    def _finish_batch_draft_edls(self, project: ProjectDocument, completed: int, failed: int) -> None:
+        self._storyline_running = False
+        self._rm_edl_btn.set_enabled(not self._analyzing_sources and not self._llm_edl_running)
+        if self.project is not project:
+            self._update_storyline_buttons()
+            self._draw_timeline()
+            return
+        self._rebuild_storyboard_tree()
+        self._draw_timeline()
+        self._update_project_header()
+        self._update_storyline_buttons()
+        if project.path is not None:
+            self._mark_saved()
+        color = M3["success"] if failed == 0 else M3["warning"]
+        self._set_storyline_progress(
+            f"Batch EDL complete — {completed} succeeded, {failed} failed.",
+            fraction=1.0,
+            color=color,
+        )
+
     def _remove_selected_edl(self) -> None:
-        if self._analyzing_sources or self._llm_edl_running or not (0 <= self.selected_edl_idx < len(self.project.edls)):
+        if self._analyzing_sources or self._llm_edl_running or self._storyline_running or not (0 <= self.selected_edl_idx < len(self.project.edls)):
             return
         doc = self.project.edls[self.selected_edl_idx]
         if not messagebox.askyesno("Remove EDL", f"Remove '{doc.name}' from the project?"):
@@ -1349,16 +1793,30 @@ class OSVAgentEditApp:
         self._tree_item_map.clear()
         self._sec_to_iid.clear()
         for edl_idx, doc in enumerate(self.project.edls):
-            edl_iid = self.tree.insert("", tk.END, text=f"EDL{edl_idx + 1} · {doc.path.stem if doc.path else doc.name}", values=(f"{doc.total_duration_sec:.1f}s",), open=True, tags=("edl_node",))
+            raw_doc = doc.raw if isinstance(doc.raw, dict) else {}
+            sl_meta = raw_doc.get("storyline") if isinstance(raw_doc.get("storyline"), dict) else {}
+            is_draft = doc.schema_kind == "storyline_clip" and not doc.segments
+            base_label = doc.name or (doc.path.stem if doc.path else f"EDL{edl_idx + 1}")
+            if is_draft:
+                role = str(sl_meta.get("story_role") or "clip").upper()
+                score = sl_meta.get("story_score", "")
+                st = str(sl_meta.get("status") or "pending_edl")
+                tag = "ERR" if st == "error" else ("RUN" if st == "generating_edl" else "Draft")
+                val = f"{role} {score}/10 · {tag}" if score != "" else f"{role} · {tag}"
+            else:
+                val = f"{doc.total_duration_sec:.1f}s"
+            edl_iid = self.tree.insert("", tk.END, text=f"{edl_idx + 1} · {base_label}", values=(val,), open=True, tags=("edl_node",))
             self._tree_item_map[edl_iid] = (edl_idx, -1)
             for sec_idx, seg in enumerate(doc.segments):
                 kf_badge = f" ◆{len(seg.keyframes)}" if seg.keyframes else ""
                 sec_iid = self.tree.insert(edl_iid, tk.END, text=f"{sec_idx + 1}. {seg.label}", values=(f"{seg.duration_sec:.1f}s y{seg.yaw:.0f}°{kf_badge}",), tags=("sec_node",))
                 self._tree_item_map[sec_iid] = (edl_idx, sec_idx)
                 self._sec_to_iid[(edl_idx, sec_idx)] = sec_iid
+        if hasattr(self, "_build_storyline_btn"):
+            self._update_storyline_buttons()
 
     def _on_tree_select(self, _event: tk.Event) -> None:
-        if self._analyzing_sources or self._llm_edl_running:
+        if self._analyzing_sources or self._llm_edl_running or self._storyline_running:
             return
         sel = self.tree.selection()
         if not sel:
@@ -1369,10 +1827,17 @@ class OSVAgentEditApp:
         edl_idx, sec_idx = mapped
         if sec_idx < 0:
             self.selected_edl_idx = edl_idx
-            if self.project.edls[edl_idx].segments:
+            doc = self.project.edls[edl_idx]
+            if doc.segments:
                 self._select_section(edl_idx, 0, jump_playhead=True)
+            else:
+                self.selected_sec_idx = -1
+                self._show_storyline_draft_details(doc)
+                self._update_storyline_buttons()
+                self._draw_timeline()
         elif (edl_idx, sec_idx) != (self.selected_edl_idx, self.selected_sec_idx):
             self._select_section(edl_idx, sec_idx, jump_playhead=True)
+            self._update_storyline_buttons()
 
     def _current_segment(self) -> tuple[EDLDocument, EDLSegment] | None:
         if 0 <= self.selected_edl_idx < len(self.project.edls):
@@ -1457,7 +1922,7 @@ class OSVAgentEditApp:
 
     def _on_reframe_changed(self) -> None:
         cur = self._current_segment()
-        if not cur or self._analyzing_sources or self._llm_edl_running:
+        if not cur or self._analyzing_sources or self._llm_edl_running or self._storyline_running:
             return
         doc, seg = cur
         yaw, pitch, fov = float(self.yaw_var.get()), float(self.pitch_var.get()), float(self.fov_var.get())
@@ -1474,14 +1939,14 @@ class OSVAgentEditApp:
         if not hasattr(self, "timeline_view"):
             return
         self.timeline_view.set_state(
-            blocked=self._analyzing_sources or self._llm_edl_running,
+            blocked=self._analyzing_sources or self._llm_edl_running or self._storyline_running,
             selected_edl_idx=self.selected_edl_idx,
             selected_sec_idx=self.selected_sec_idx,
             playhead_sec=self.playhead_sec,
         )
 
     def _on_timeline_select_edl(self, edl_idx: int) -> None:
-        if self._analyzing_sources or self._llm_edl_running or not (0 <= edl_idx < len(self.project.edls)):
+        if self._analyzing_sources or self._llm_edl_running or self._storyline_running or not (0 <= edl_idx < len(self.project.edls)):
             return
         self.selected_edl_idx = edl_idx
         doc = self.project.edls[edl_idx]
@@ -1489,17 +1954,19 @@ class OSVAgentEditApp:
             self._select_section(edl_idx, 0, jump_playhead=True)
         else:
             self.selected_sec_idx = -1
+            self._show_storyline_draft_details(doc)
             self._draw_timeline()
+        self._update_storyline_buttons()
 
     def _on_timeline_select_section(self, edl_idx: int, sec_idx: int, seek_sec: float | None = None) -> None:
-        if self._analyzing_sources or self._llm_edl_running:
+        if self._analyzing_sources or self._llm_edl_running or self._storyline_running:
             return
         self._select_section(edl_idx, sec_idx, jump_playhead=(seek_sec is None))
         if seek_sec is not None:
             self._set_playhead(seek_sec)
 
     def _on_timeline_reorder_edl(self, from_idx: int, to_idx: int) -> None:
-        if self._analyzing_sources or self._llm_edl_running:
+        if self._analyzing_sources or self._llm_edl_running or self._storyline_running:
             return
         n = len(self.project.edls)
         if not (0 <= from_idx < n and 0 <= to_idx < n) or from_idx == to_idx:
