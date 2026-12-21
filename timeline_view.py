@@ -37,6 +37,7 @@ class DualTrackTimeline(tk.Frame):
         on_select_section: Callable[[int, int, float | None], None],
         on_seek: Callable[[float], None],
         on_segment_trimmed: Callable[[int, int], None],
+        on_toggle_section_included: Callable[[int, int], None] | None = None,
     ) -> None:
         super().__init__(parent, bg=M3["surface"])
         self._get_project = get_project
@@ -46,6 +47,7 @@ class DualTrackTimeline(tk.Frame):
         self._on_select_section = on_select_section
         self._on_seek = on_seek
         self._on_segment_trimmed = on_segment_trimmed
+        self._on_toggle_section_included = on_toggle_section_included
 
         self._blocked = False
         self._selected_edl_idx = -1
@@ -60,17 +62,10 @@ class DualTrackTimeline(tk.Frame):
         self._drag_edl_moved = False
         self._drop_insert_idx: int | None = None
 
-        # Bottom track geometry & drag-trim/extend state
+        # Bottom track geometry & Include/Exclude pill hitboxes
         self._bot_boxes: list[tuple[float, float, int, float, float]] = []  # (x0, x1, sec_idx, start_in_edl, end_in_edl)
+        self._toggle_btns: list[tuple[float, float, float, float, int]] = []  # (bx0, by0, bx1, by1, sec_idx)
         self._bot_px_per_sec = EDL_PIXELS_PER_SECOND
-        self._trim_mode: str | None = None  # "left" | "right" | None
-        self._trim_sec_idx: int | None = None
-        self._trim_start_x = 0.0
-        self._trim_px_per_sec = EDL_PIXELS_PER_SECOND
-        self._trim_orig_in = 0.0
-        self._trim_orig_out = 0.0
-        self._trim_max_dur: float | None = None
-        self._trim_changed = False
 
         self._build_ui()
 
@@ -369,12 +364,13 @@ class DualTrackTimeline(tk.Frame):
         self._on_select_edl(from_idx)
 
     # ==================================================================
-    # BOTTOM TRACK — EDL View (slices + keyframes + drag-edge trim/extend)
+    # BOTTOM TRACK — EDL View (slices + keyframes + Include/Exclude)
     # ==================================================================
     def _draw_bottom(self) -> None:
         c = self._bot_canvas
         c.delete("all")
         self._bot_boxes.clear()
+        self._toggle_btns.clear()
         w, h = max(1, c.winfo_width()), max(1, c.winfo_height())
 
         proj = self._get_project()
@@ -385,7 +381,7 @@ class DualTrackTimeline(tk.Frame):
             c.create_text(
                 w // 2,
                 h // 2,
-                text="Timeline locked while analysis runs…" if self._blocked else "Click a clip on Clip Overview above to edit its EDL slices & keyframes",
+                text="Timeline locked while analysis runs…" if self._blocked else "Click a clip on Clip Overview above to view its EDL slices & keyframes",
                 fill=M3["on_surface_muted"] if self._blocked else M3["on_surface_dim"],
                 font=FONTS["caption"],
             )
@@ -396,7 +392,7 @@ class DualTrackTimeline(tk.Frame):
         name = doc.name or (doc.path.stem if doc.path else f"Clip {self._selected_edl_idx + 1}")
         self._bot_title_var.set(f"EDL VIEW · {name}  ({total:.1f}s)")
         self._bot_hint_var.set(
-            "Locked during analysis" if self._blocked else "Drag slice edges to extend/trim  ·  Click slice to set keyframes"
+            "Locked during analysis" if self._blocked else "Click slice to seek  ·  Click Include/Exclude pill  ·  Dimmed = removed"
         )
 
         if total <= 0 or not doc.segments:
@@ -461,34 +457,52 @@ class DualTrackTimeline(tk.Frame):
             self._bot_boxes.append((x0, draw_x1, sec_idx, start_in_edl, end_in_edl))
 
             color = palette[sec_idx % len(palette)]
+            is_excluded = isinstance(seg.raw, dict) and seg.raw.get("included") is False
             is_sel = sec_idx == self._selected_sec_idx
-            c.create_rectangle(
-                x0 + 1, y0 + 2, draw_x1, y1 - 2,
-                fill=color,
-                outline=M3["primary"] if is_sel else M3["surface"],
-                width=2 if is_sel else 1,
-            )
+            fill_color = M3["surface_container"] if is_excluded else color
+            outline_color = M3["primary"] if is_sel else (M3["outline_variant"] if is_excluded else M3["surface"])
+            rect_kwargs: dict = {
+                "fill": fill_color,
+                "outline": outline_color,
+                "width": 2 if is_sel else 1,
+            }
+            if is_excluded and not is_sel:
+                rect_kwargs["dash"] = (3, 2)
+            c.create_rectangle(x0 + 1, y0 + 2, draw_x1, y1 - 2, **rect_kwargs)
 
-            # Subtle resize grip lines on left/right edges when wide enough
-            if draw_x1 - x0 > 24:
-                c.create_line(x0 + 4, y0 + 12, x0 + 4, y1 - 12, fill=M3["on_surface_muted"], width=1)
-                c.create_line(draw_x1 - 3, y0 + 12, draw_x1 - 3, y1 - 12, fill=M3["on_surface_muted"], width=1)
+            text_color = M3["on_surface_dim"] if is_excluded else M3["on_surface"]
+            sub_color = M3["on_surface_dim"] if is_excluded else M3["on_surface_muted"]
 
             if draw_x1 - x0 > 64:
                 c.create_text(
-                    x0 + 10, y0 + 16,
+                    x0 + 8, y0 + 16,
                     text=seg.label,
                     anchor=tk.W,
-                    fill=M3["on_surface"],
+                    fill=text_color,
                     font=FONTS["label"],
                 )
                 c.create_text(
-                    x0 + 10, y0 + 32,
+                    x0 + 8, y0 + 32,
                     text=f"{seg.in_sec:.1f}–{seg.out_sec:.1f}s · y{seg.yaw:.0f}°",
                     anchor=tk.W,
-                    fill=M3["on_surface_muted"],
+                    fill=sub_color,
                     font=FONTS["mono_sm"],
                 )
+
+            # Clickable Include / Exclude pill on each section box
+            pill_w = 50
+            pill_h = 16
+            if draw_x1 - x0 >= pill_w + 8:
+                bx1 = draw_x1 - 5
+                bx0 = bx1 - pill_w
+                by0 = y0 + 5
+                by1 = by0 + pill_h
+                pill_text = "Include" if is_excluded else "Exclude"
+                pill_bg = M3["primary"] if is_excluded else M3["surface_high"]
+                pill_fg = M3["on_primary"] if is_excluded else M3["on_surface_muted"]
+                c.create_rectangle(bx0, by0, bx1, by1, fill=pill_bg, outline=M3["outline_variant"], width=1)
+                c.create_text((bx0 + bx1) / 2.0, (by0 + by1) / 2.0, text=pill_text, fill=pill_fg, font=("Segoe UI", 7, "bold"))
+                self._toggle_btns.append((bx0, by0, bx1, by1, sec_idx))
 
             if seg.keyframes and dur > 0:
                 ky = y1 - 12
@@ -504,22 +518,25 @@ class DualTrackTimeline(tk.Frame):
             c.create_line(px, 4, px, h - 4, fill=M3["playhead"], width=2)
             c.create_polygon(px - 6, 3, px + 6, 3, px, 11, fill=M3["playhead"], outline=M3["playhead"])
 
+    def _hit_toggle_btn(self, x: float, y: float) -> int | None:
+        for bx0, by0, bx1, by1, sec_idx in self._toggle_btns:
+            if bx0 <= x <= bx1 and by0 <= y <= by1:
+                return sec_idx
+        return None
+
     def _hit_bot(self, x: float) -> tuple[int, str] | None:
         for x0, x1, sec_idx, _s, _e in self._bot_boxes:
-            if abs(x - x0) <= EDGE_HIT_PX:
-                return sec_idx, "left"
-            if abs(x - x1) <= EDGE_HIT_PX:
-                return sec_idx, "right"
             if x0 <= x <= x1:
                 return sec_idx, "body"
         return None
 
     def _on_bot_hover(self, event: tk.Event) -> None:
-        if self._blocked or self._trim_mode is not None:
+        if self._blocked:
             return
-        hit = self._hit_bot(self._bot_canvas.canvasx(event.x))
-        if hit and hit[1] in ("left", "right"):
-            self._bot_canvas.configure(cursor="sb_h_double_arrow")
+        px = self._bot_canvas.canvasx(event.x)
+        py = self._bot_canvas.canvasy(event.y)
+        if self._hit_toggle_btn(px, py) is not None:
+            self._bot_canvas.configure(cursor="hand2")
         else:
             self._bot_canvas.configure(cursor="arrow")
 
@@ -529,68 +546,24 @@ class DualTrackTimeline(tk.Frame):
         proj = self._get_project()
         if not (0 <= self._selected_edl_idx < len(proj.edls)):
             return
-        doc = proj.edls[self._selected_edl_idx]
         pointer_x = self._bot_canvas.canvasx(event.x)
-        hit = self._hit_bot(pointer_x)
-        if hit and hit[1] in ("left", "right"):
-            sec_idx, mode = hit
-            seg = doc.segments[sec_idx]
-            self._trim_mode = mode
-            self._trim_sec_idx = sec_idx
-            self._trim_start_x = pointer_x
-            self._trim_px_per_sec = self._bot_px_per_sec
-            self._trim_orig_in = float(seg.in_sec)
-            self._trim_orig_out = float(seg.out_sec)
-            self._trim_max_dur = self._source_duration_for(seg)
-            self._trim_changed = False
-            self._on_select_section(self._selected_edl_idx, sec_idx, None)
+        pointer_y = self._bot_canvas.canvasy(event.y)
+        toggle_sec_idx = self._hit_toggle_btn(pointer_x, pointer_y)
+        if toggle_sec_idx is not None:
+            if self._on_toggle_section_included is not None:
+                self._on_toggle_section_included(self._selected_edl_idx, toggle_sec_idx)
             return
 
-        # Click or scrub inside the selected EDL
+        # Click or scrub inside the selected EDL (drag-to-resize disabled)
         self._seek_bot(pointer_x)
 
     def _on_bot_drag(self, event: tk.Event) -> None:
         if self._blocked:
             return
-        if self._trim_mode is not None and self._trim_sec_idx is not None:
-            proj = self._get_project()
-            if not (0 <= self._selected_edl_idx < len(proj.edls)):
-                return
-            doc = proj.edls[self._selected_edl_idx]
-            if not (0 <= self._trim_sec_idx < len(doc.segments)):
-                return
-            seg = doc.segments[self._trim_sec_idx]
-            pointer_x = self._bot_canvas.canvasx(event.x)
-            dt = (pointer_x - self._trim_start_x) / max(1.0, self._trim_px_per_sec)
-
-            if self._trim_mode == "left":
-                new_in = max(0.0, min(self._trim_orig_in + dt, self._trim_orig_out - MIN_SEG_DUR))
-                if abs(new_in - seg.in_sec) > 0.005:
-                    seg.in_sec = round(new_in, 2)
-                    self._trim_changed = True
-            else:
-                upper = self._trim_max_dur if self._trim_max_dur is not None else (self._trim_orig_out + 60.0)
-                new_out = max(self._trim_orig_in + MIN_SEG_DUR, min(self._trim_orig_out + dt, upper))
-                if abs(new_out - seg.out_sec) > 0.005:
-                    seg.out_sec = round(new_out, 2)
-                    self._trim_changed = True
-
-            self.redraw()
-            return
-
         self._seek_bot(self._bot_canvas.canvasx(event.x))
 
     def _on_bot_release(self, _event: tk.Event) -> None:
-        if self._trim_mode is not None:
-            edl_idx = self._selected_edl_idx
-            sec_idx = self._trim_sec_idx
-            changed = self._trim_changed
-            self._trim_mode = None
-            self._trim_sec_idx = None
-            self._trim_changed = False
-            self._bot_canvas.configure(cursor="arrow")
-            if changed and sec_idx is not None:
-                self._on_segment_trimmed(edl_idx, sec_idx)
+        self._bot_canvas.configure(cursor="arrow")
 
     def _seek_bot(self, x: float) -> None:
         proj = self._get_project()

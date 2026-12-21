@@ -610,6 +610,7 @@ class OSVAgentEditApp:
             on_select_section=self._on_timeline_select_section,
             on_seek=self._set_playhead,
             on_segment_trimmed=self._on_timeline_segment_trimmed,
+            on_toggle_section_included=self._toggle_section_included,
         )
         self.timeline_view.pack(fill=tk.BOTH, expand=True, padx=1, pady=1)
 
@@ -2472,6 +2473,34 @@ class OSVAgentEditApp:
         self._refresh_kf_ui(doc, seg)
         self._draw_timeline()
         self._schedule_render(immediate=True)
+        if self.project.path is not None:
+            try:
+                save_project(self.project, self.project.path)
+                self._mark_saved()
+            except Exception:
+                pass
+
+    def _toggle_section_included(self, edl_idx: int, sec_idx: int) -> None:
+        if self._analyzing_sources or self._llm_edl_running or self._storyline_running or self._storyline_groups_running or self._build_group_edls_running:
+            return
+        if not (0 <= edl_idx < len(self.project.edls)):
+            return
+        doc = self.project.edls[edl_idx]
+        if not (0 <= sec_idx < len(doc.segments)):
+            return
+        seg = doc.segments[sec_idx]
+        raw = dict(seg.raw) if isinstance(seg.raw, dict) else {}
+        currently_included = raw.get("included", True) is not False
+        new_included = not currently_included
+        raw["included"] = new_included
+        seg.raw = raw
+        seg.keep_audio = "original" if new_included else "mute"
+        if isinstance(doc.raw, dict):
+            doc.raw["included_count"] = sum(
+                1 for s in doc.segments if not (isinstance(s.raw, dict) and s.raw.get("included") is False)
+            )
+        self._rebuild_storyboard_tree()
+        self._draw_timeline()
         if self.project.path is not None:
             try:
                 save_project(self.project, self.project.path)

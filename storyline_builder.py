@@ -918,43 +918,44 @@ def build_group_edls_from_storyline(
                         "beat": beat,
                     }
                 )
-                if include:
-                    seg_num = len(included_segments) + 1
-                    seg_beat = beat or (
-                        sec_payload["transcript"][:40] if sec_payload["transcript"] else f"{clip_id} #{s_idx}"
+                seg_num = len(included_segments) + 1
+                seg_beat = beat or (
+                    sec_payload["transcript"][:40] if sec_payload["transcript"] else f"{clip_id} #{s_idx}"
+                )
+                included_segments.append(
+                    EDLSegment(
+                        id=f"{group_id}_S{seg_num:02d}",
+                        clip_id=clip_id,
+                        source_path=src.file_path,
+                        beat=seg_beat,
+                        in_sec=sec_payload["start_sec"],
+                        out_sec=sec_payload["end_sec"],
+                        fps=float(card.get("fps") or 50.0),
+                        yaw=0.0,
+                        pitch=0.0,
+                        roll=0.0,
+                        fov=115.0,
+                        stab="horizon",
+                        keep_audio="original" if include else "mute",
+                        transcript_cue=sec_payload["transcript"],
+                        note=reason,
+                        is_360=is_360,
+                        keyframes=[],
+                        raw={
+                            "group_id": group_id,
+                            "section_index": s_idx,
+                            "included": include,
+                            "judge_reason": reason,
+                        },
                     )
-                    included_segments.append(
-                        EDLSegment(
-                            id=f"{group_id}_S{seg_num:02d}",
-                            clip_id=clip_id,
-                            source_path=src.file_path,
-                            beat=seg_beat,
-                            in_sec=sec_payload["start_sec"],
-                            out_sec=sec_payload["end_sec"],
-                            fps=float(card.get("fps") or 50.0),
-                            yaw=0.0,
-                            pitch=0.0,
-                            roll=0.0,
-                            fov=115.0,
-                            stab="horizon",
-                            keep_audio="original",
-                            transcript_cue=sec_payload["transcript"],
-                            note=reason,
-                            is_360=is_360,
-                            keyframes=[],
-                            raw={
-                                "group_id": group_id,
-                                "section_index": s_idx,
-                                "judge_reason": reason,
-                            },
-                        )
-                    )
+                )
 
         out_grp["judged_sections"] = judged_sections
         updated_groups.append(out_grp)
 
-        # Step 3: Build final EDLDocument for this group from included sections
+        # Step 3: Build final EDLDocument for this group (includes both kept and LLM-removed sections)
         if included_segments:
+            included_count = sum(1 for seg in included_segments if seg.raw.get("included", True))
             edl_name = f"{header_time} - {location}" if location and location != "…" else header_time
             edl_docs.append(
                 EDLDocument(
@@ -969,7 +970,7 @@ def build_group_edls_from_storyline(
                         "header_time": header_time,
                         "location": location,
                         "storyline": group_storyline,
-                        "included_count": len(included_segments),
+                        "included_count": included_count,
                         "total_judged": len(judged_sections),
                     },
                 )

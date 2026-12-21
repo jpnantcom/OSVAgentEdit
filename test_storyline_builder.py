@@ -275,10 +275,14 @@ class StorylineBuilderTests(unittest.TestCase):
         self.assertEqual(len(updated[0]["judged_sections"]), 2)
         self.assertEqual(len(edls), 1)
         self.assertEqual(edls[0].name, "Dec 6, 15:00 - Airport Terminal")
-        self.assertEqual(len(edls[0].segments), 1)
+        self.assertEqual(len(edls[0].segments), 2)
+        self.assertEqual(edls[0].raw["included_count"], 1)
         self.assertEqual(edls[0].segments[0].beat, "Trying new camera")
         self.assertEqual(edls[0].segments[0].in_sec, 0.0)
         self.assertEqual(edls[0].segments[0].out_sec, 5.0)
+        self.assertTrue(edls[0].segments[0].raw["included"])
+        self.assertFalse(edls[0].segments[1].raw["included"])
+        self.assertEqual(edls[0].segments[1].keep_audio, "mute")
 
 
 if __name__ == "__main__":
