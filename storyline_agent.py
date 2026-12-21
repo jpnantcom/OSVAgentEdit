@@ -28,7 +28,12 @@ from llm_service import (
 from project_store import ProjectDocument, SourceMediaItem, load_project, save_project
 
 
-PROMPT_CONFIG_PATH = Path(__file__).resolve().with_name("Storyline_Prompt.md")
+PROMPTS_DIR = Path(__file__).resolve().with_name("prompts")
+PROMPT_FILES: dict[str, str] = {
+    "Storyline Single": "storyline_single.md",
+    "Storyline Triage": "storyline_triage.md",
+    "Storyline Assemble": "storyline_assemble.md",
+}
 ALLOWED_STORY_ROLES = frozenset(
     {"hook", "establishing", "action", "dialogue", "transition", "b_roll", "closing"}
 )
@@ -37,19 +42,23 @@ DEFAULT_TRIAGE_BATCH_SIZE = 12
 
 
 def _load_prompt_template(section_name: str, prompt_path: Path | None = None) -> Template:
-    path = prompt_path or PROMPT_CONFIG_PATH
-    sections: dict[str, list[str]] = {}
-    current_section: str | None = None
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if line.startswith("## "):
-            current_section = line[3:].strip()
-            sections[current_section] = []
-        elif current_section is not None:
-            sections[current_section].append(line)
+    if prompt_path is not None:
+        if not prompt_path.is_file():
+            raise FileNotFoundError(f"Prompt file not found for '{section_name}': {prompt_path}")
+        content = prompt_path.read_text(encoding="utf-8").strip()
+        if not content:
+            raise ValueError(f"Prompt file for '{section_name}' is empty: {prompt_path}")
+        return Template(content)
 
-    content = "\n".join(sections.get(section_name, [])).strip()
+    filename = PROMPT_FILES.get(section_name)
+    if filename is None:
+        raise ValueError(f"Unknown prompt name '{section_name}'. Expected one of: {', '.join(PROMPT_FILES)}")
+    target = PROMPTS_DIR / filename
+    if not target.is_file():
+        raise FileNotFoundError(f"Prompt file not found for '{section_name}': {target}")
+    content = target.read_text(encoding="utf-8").strip()
     if not content:
-        raise ValueError(f"Prompt section '{section_name}' is missing or empty in {path}.")
+        raise ValueError(f"Prompt file for '{section_name}' is empty: {target}")
     return Template(content)
 
 

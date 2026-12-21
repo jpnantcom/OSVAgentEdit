@@ -31,22 +31,24 @@ from osv_renderer import discover_osvpy_dll
 from osvpy import OsvClip, OsvVideoClip
 
 
-PROMPT_CONFIG_PATH = Path(__file__).resolve().with_name("EDL_Prompt.md")
+PROMPTS_DIR = Path(__file__).resolve().with_name("prompts")
+PROMPT_FILES: dict[str, str] = {
+    "Pass 1": "pass1_segments.md",
+    "Pass 2": "pass2_reframe.md",
+    "Pass 3": "pass3_refine.md",
+}
 
 
-def _load_prompt_template(pass_name: str) -> Template:
-    sections: dict[str, list[str]] = {}
-    current_section: str | None = None
-    for line in PROMPT_CONFIG_PATH.read_text(encoding="utf-8").splitlines():
-        if line.startswith("## "):
-            current_section = line[3:].strip()
-            sections[current_section] = []
-        elif current_section is not None:
-            sections[current_section].append(line)
-
-    content = "\n".join(sections.get(pass_name, [])).strip()
+def _load_prompt_template(pass_name: str, prompts_dir: Path | None = None) -> Template:
+    filename = PROMPT_FILES.get(pass_name)
+    if filename is None:
+        raise ValueError(f"Unknown prompt name '{pass_name}'. Expected one of: {', '.join(PROMPT_FILES)}")
+    target = (prompts_dir or PROMPTS_DIR) / filename
+    if not target.is_file():
+        raise FileNotFoundError(f"Prompt file not found for '{pass_name}': {target}")
+    content = target.read_text(encoding="utf-8").strip()
     if not content:
-        raise ValueError(f"Prompt section '{pass_name}' is missing or empty in {PROMPT_CONFIG_PATH}.")
+        raise ValueError(f"Prompt file for '{pass_name}' is empty: {target}")
     return Template(content)
 
 
