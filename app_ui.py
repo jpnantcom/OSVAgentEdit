@@ -251,6 +251,12 @@ class OSVAgentEditApp:
         self._active_group_edl_id: str | None = None
         self._storyline_groups_visible = False
         self._storyline_groups_data: list[dict[str, Any]] = []
+        self._storyline_story_groups: list[dict[str, Any]] = []
+        self._storyline_overall_narrative: str = ""
+        self._collapsed_story_groups: set[str] = set()
+        self._storyline_display_items: list[dict[str, Any]] = []
+        self._storyline_overall_running = False
+        self._pending_group_edl_queue: list[str] = []
         self._storyline_group_widgets: dict[int, tuple[tk.Frame, int]] = {}
         self._storyline_group_layout: list[tuple[float, float]] = []
         self._storyline_group_heights: list[float] = []
@@ -487,6 +493,7 @@ class OSVAgentEditApp:
         self._rm_edl_btn.pack(side=tk.RIGHT)
         self._build_groups_btn = MaterialButton(sb_hdr, text="Storyline", variant="tonal", height=24, padx=8, bg=M3["surface_container"], command=self._build_storyline_groups_clicked)
         self._build_groups_btn.pack(side=tk.RIGHT, padx=(0, 4))
+        self._group_stories_btn = MaterialButton(sb_hdr, text="Group Stories", variant="text", height=24, padx=8, bg=M3["surface_container"], command=self._group_stories_clicked)
         self._sb_back_btn = MaterialButton(sb_hdr, text="↑ Storyboard", variant="text", height=24, padx=8, bg=M3["surface_container"], command=self._show_global_storyboard)
         make_hairline(sb_panel, "h").pack(fill=tk.X)
 
@@ -659,6 +666,11 @@ class OSVAgentEditApp:
         self._active_storyboard_source_idx = None
         saved_groups = (self.project.storyline_plan or {}).get("time_groups") or []
         self._storyline_groups_data = list(saved_groups) if isinstance(saved_groups, list) else []
+        saved_stories = (self.project.storyline_plan or {}).get("story_groups") or []
+        self._storyline_story_groups = list(saved_stories) if isinstance(saved_stories, list) else []
+        self._storyline_overall_narrative = str((self.project.storyline_plan or {}).get("overall_narrative") or "")
+        self._collapsed_story_groups.clear()
+        self._pending_group_edl_queue.clear()
         self._set_blocked(False)
         self._working_folder_var.set(self.project.working_folder or "No folder selected")
         self._rebuild_sources_grid()
@@ -891,6 +903,7 @@ class OSVAgentEditApp:
         self._sb_title_var.set(f"Contact Sheet for {src.clip_id or src.filename}")
         self._rm_edl_btn.pack_forget()
         self._build_groups_btn.pack_forget()
+        self._group_stories_btn.pack_forget()
         self._sb_back_btn.pack(side=tk.RIGHT)
         self._sb_contact.pack(fill=tk.BOTH, expand=True)
         if not self._llm_edl_running:
@@ -1560,9 +1573,19 @@ class OSVAgentEditApp:
     def _update_storyline_buttons(self) -> None:
         if not hasattr(self, "_build_groups_btn"):
             return
-        busy = self._analyzing_sources or self._llm_edl_running or self._storyline_running or self._storyline_groups_running or self._build_group_edls_running
+        busy = (
+            self._analyzing_sources
+            or self._llm_edl_running
+            or self._storyline_running
+            or self._storyline_groups_running
+            or self._storyline_overall_running
+            or self._build_group_edls_running
+        )
         has_sources = bool(self.project.sources)
         self._build_groups_btn.set_enabled(has_sources and not busy)
+        if hasattr(self, "_group_stories_btn"):
+            has_groups = bool(self._storyline_groups_data or (self.project.storyline_plan or {}).get("time_groups"))
+            self._group_stories_btn.set_enabled(has_groups and not busy)
 
     def _set_storyline_progress(self, message: str, fraction: float | None = None, color: str | None = None) -> None:
         self._storyline_progress_var.set(message)
@@ -1600,12 +1623,30 @@ class OSVAgentEditApp:
         self._rm_edl_btn.pack_forget()
         self._sb_back_btn.pack_forget()
         self._build_groups_btn.pack_forget()
+        self._group_stories_btn.pack_forget()
         groups = self._storyline_groups_data or self.project.storyline_plan.get("time_groups") or []
+        self._storyline_groups_data = list(groups) if isinstance(groups, list) else []
+        if not self._storyline_story_groups:
+            saved_stories = (self.project.storyline_plan or {}).get("story_groups") or []
+            self._storyline_story_groups = list(saved_stories) if isinstance(saved_stories, list) else []
+        if not self._storyline_overall_narrative:
+            self._storyline_overall_narrative = str((self.project.storyline_plan or {}).get("overall_narrative") or "")
         self._build_groups_btn.set_text("Regenerate" if groups else "Storyline")
         self._build_groups_btn.pack(side=tk.RIGHT, padx=(0, 4))
+        if groups:
+            self._group_stories_btn.set_text("Regroup Stories" if self._storyline_story_groups else "Group Stories")
+            self._group_stories_btn.pack(side=tk.RIGHT, padx=(0, 2))
         self._sb_groups.pack(fill=tk.BOTH, expand=True)
-        busy = self._analyzing_sources or self._llm_edl_running or self._storyline_running or self._storyline_groups_running or self._build_group_edls_running
+        busy = (
+            self._analyzing_sources
+            or self._llm_edl_running
+            or self._storyline_running
+            or self._storyline_groups_running
+            or self._storyline_overall_running
+            or self._build_group_edls_running
+        )
         self._build_groups_btn.set_enabled(bool(self.project.sources) and not busy)
+        self._group_stories_btn.set_enabled(bool(groups) and not busy)
         self._render_storyline_groups(groups)
         self._ensure_storyline_samples(groups)
 
@@ -1630,6 +1671,56 @@ class OSVAgentEditApp:
                 last = last[:-1]
             lines[-1] = f"{last.rstrip()}…"
         return lines
+
+    def _build_storyline_display_items(
+        self,
+        groups: list[dict[str, Any]],
+        story_groups: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        if not groups:
+            return []
+        if not story_groups:
+            return [
+                {"kind": "time_group", "group": grp, "story_id": "", "indented": False}
+                for grp in groups
+            ]
+        group_by_id = {str(g.get("group_id") or ""): g for g in groups if str(g.get("group_id") or "")}
+        items: list[dict[str, Any]] = []
+        used_ids: set[str] = set()
+        for sg in story_groups:
+            if not isinstance(sg, dict):
+                continue
+            story_id = str(sg.get("story_id") or "").strip()
+            member_ids = [str(gid).strip() for gid in (sg.get("group_ids") or []) if str(gid).strip() in group_by_id and str(gid).strip() not in used_ids]
+            if not member_ids:
+                continue
+            used_ids.update(member_ids)
+            members = [group_by_id[gid] for gid in member_ids]
+            items.append({"kind": "story_header", "story": sg, "group_ids": member_ids, "members": members})
+            if story_id not in self._collapsed_story_groups:
+                for grp in members:
+                    items.append({"kind": "time_group", "group": grp, "story_id": story_id, "indented": True})
+        for grp in groups:
+            gid = str(grp.get("group_id") or "")
+            if gid not in used_ids:
+                items.append({"kind": "time_group", "group": grp, "story_id": "", "indented": False})
+        return items
+
+    def _storyline_display_item_height_estimate(self, item: dict[str, Any], width: int) -> float:
+        if item.get("kind") == "story_header":
+            sg = item["story"]
+            story_id = str(sg.get("story_id") or "")
+            collapsed = story_id in self._collapsed_story_groups
+            height = 42
+            if not collapsed:
+                narrative = str(sg.get("narrative") or "").strip()
+                if narrative:
+                    text_width = max(120, width - 36)
+                    height += len(self._wrap_storyline_text(narrative, self._storyline_body_font, text_width, 6)) * 15 + 10
+            return float(height)
+        indented = bool(item.get("indented"))
+        eff_width = max(240, width - (16 if indented else 0))
+        return self._storyline_group_height_estimate(item["group"], eff_width)
 
     def _storyline_group_height_estimate(self, group: dict[str, Any], width: int) -> float:
         card_width = max(240, width - 20)
@@ -1661,9 +1752,17 @@ class OSVAgentEditApp:
     def _rebuild_storyline_group_layout(self) -> None:
         y = 6.0
         self._storyline_group_layout.clear()
-        for height in self._storyline_group_heights:
+        for idx, height in enumerate(self._storyline_group_heights):
             self._storyline_group_layout.append((y, y + height))
-            y += height + 8
+            gap = 6.0
+            if idx + 1 < len(self._storyline_display_items):
+                next_item = self._storyline_display_items[idx + 1]
+                cur_item = self._storyline_display_items[idx]
+                if cur_item.get("kind") == "story_header" and next_item.get("indented"):
+                    gap = 4.0
+                elif next_item.get("kind") == "story_header":
+                    gap = 12.0
+            y += height + gap
         width = max(1, self._groups_canvas.winfo_width())
         self._groups_canvas.configure(scrollregion=(0, 0, width, max(y, self._groups_canvas.winfo_height())))
 
@@ -1701,8 +1800,8 @@ class OSVAgentEditApp:
         top = self._groups_canvas.canvasy(0)
         self._storyline_group_canvas_width = event.width
         self._storyline_group_heights = [
-            self._storyline_group_height_estimate(group, max(280, event.width - 16))
-            for group in self._storyline_groups_data
+            self._storyline_display_item_height_estimate(item, max(280, event.width - 16))
+            for item in self._storyline_display_items
         ]
         for index in list(self._storyline_group_widgets):
             self._destroy_storyline_group_widget(index)
@@ -1721,7 +1820,7 @@ class OSVAgentEditApp:
         self._storyline_group_render_pending = False
         if not self._storyline_groups_visible or not self._groups_canvas.winfo_exists():
             return
-        if not self._storyline_groups_data:
+        if not self._storyline_display_items:
             return
 
         view_top = self._groups_canvas.canvasy(0)
@@ -1735,7 +1834,7 @@ class OSVAgentEditApp:
             len(self._storyline_group_layout),
         )
         start = max(0, first_visible - 1)
-        end = min(len(self._storyline_groups_data), last_visible + 1)
+        end = min(len(self._storyline_display_items), last_visible + 1)
         wanted = set(range(start, end))
         for index in list(self._storyline_group_widgets):
             if index not in wanted:
@@ -1749,7 +1848,15 @@ class OSVAgentEditApp:
         try:
             for index in range(start, end):
                 if index not in self._storyline_group_widgets:
-                    frame = self._build_storyline_group_card(self._storyline_groups_data[index], width)
+                    item = self._storyline_display_items[index]
+                    if item.get("kind") == "story_header":
+                        frame = self._build_story_group_header_card(item, width)
+                    else:
+                        frame = self._build_storyline_group_card(
+                            item["group"],
+                            width,
+                            indented=bool(item.get("indented")),
+                        )
                     window_id = self._groups_canvas.create_window(
                         8,
                         self._storyline_group_layout[index][0],
@@ -1780,16 +1887,154 @@ class OSVAgentEditApp:
         if height_changed:
             self._schedule_storyline_group_render()
 
-    def _build_storyline_group_card(self, group: dict[str, Any], width: int) -> tk.Frame:
-        frame = tk.Frame(
+    def _toggle_story_group(self, story_id: str) -> None:
+        if not story_id:
+            return
+        if story_id in self._collapsed_story_groups:
+            self._collapsed_story_groups.remove(story_id)
+        else:
+            self._collapsed_story_groups.add(story_id)
+        if self._storyline_groups_visible:
+            self._render_storyline_groups(self._storyline_groups_data)
+
+    def _add_story_group_to_timeline(self, story_id: str) -> None:
+        if (
+            self._analyzing_sources
+            or self._llm_edl_running
+            or self._storyline_running
+            or self._storyline_groups_running
+            or self._storyline_overall_running
+            or self._build_group_edls_running
+        ):
+            return
+        sg = next((s for s in self._storyline_story_groups if str(s.get("story_id") or "") == story_id), None)
+        if sg is None:
+            return
+        existing_gids = {
+            str(doc.raw.get("group_id") or "")
+            for doc in self.project.edls
+            if doc.schema_kind == "storyline_group_edl" and isinstance(doc.raw, dict)
+        }
+        unadded = [str(gid).strip() for gid in (sg.get("group_ids") or []) if str(gid).strip() and str(gid).strip() not in existing_gids]
+        if not unadded:
+            return
+        self._pending_group_edl_queue = unadded[1:]
+        _debug_log(f"[AddStoryGroup] story_id={story_id!r} first={unadded[0]!r} queued={self._pending_group_edl_queue}")
+        self._add_storyline_group_to_timeline(unadded[0])
+
+    def _build_story_group_header_card(self, item: dict[str, Any], width: int) -> tk.Frame:
+        sg = item["story"]
+        story_id = str(sg.get("story_id") or "")
+        member_ids: list[str] = list(item.get("group_ids") or [])
+        collapsed = story_id in self._collapsed_story_groups
+
+        outer = tk.Frame(
             self._groups_canvas,
-            bg=M3["surface_container"],
+            bg=M3["surface_high"],
             highlightthickness=1,
-            highlightbackground=M3["outline_variant"],
-            padx=8,
-            pady=6,
+            highlightbackground=M3["primary"] if not collapsed else M3["outline_variant"],
         )
-        card_width = max(240, width - 20)
+        accent = tk.Frame(outer, bg=M3["primary"], width=4)
+        accent.pack(side=tk.LEFT, fill=tk.Y)
+
+        body = tk.Frame(outer, bg=M3["surface_high"], padx=8, pady=6)
+        body.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        header_row = tk.Frame(body, bg=M3["surface_high"])
+        header_row.pack(fill=tk.X)
+
+        chevron = "▶" if collapsed else "▼"
+        date_range = str(sg.get("date_range") or "").strip()
+        title = str(sg.get("title") or "Story Chapter").strip()
+        label_core = f"{date_range} : {title}" if date_range else title
+        count_suffix = f"  ({len(member_ids)})" if member_ids else ""
+        full_title = f"{chevron}  {label_core}{count_suffix}"
+
+        title_lbl = tk.Label(
+            header_row,
+            text=full_title,
+            bg=M3["surface_high"],
+            fg=M3["primary"],
+            font=FONTS["body_bold"],
+            anchor=tk.W,
+            cursor="hand2",
+        )
+        title_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        title_lbl.bind("<Button-1>", lambda _e, sid=story_id: self._toggle_story_group(sid))
+
+        existing_gids = {
+            str(doc.raw.get("group_id") or "")
+            for doc in self.project.edls
+            if doc.schema_kind == "storyline_group_edl" and isinstance(doc.raw, dict)
+        }
+        all_added = bool(member_ids) and all(gid in existing_gids for gid in member_ids)
+        adding = bool(
+            self._active_group_edl_id in member_ids
+            or any(gid in member_ids for gid in self._pending_group_edl_queue)
+        )
+        add_btn = MaterialButton(
+            header_row,
+            text="Adding…" if adding else ("Added" if all_added else "Add to Timeline"),
+            variant="tonal" if (all_added and not adding) else "filled",
+            height=24,
+            padx=8,
+            bg=M3["surface_high"],
+            command=lambda sid=story_id: self._add_story_group_to_timeline(sid),
+        )
+        add_btn.pack(side=tk.RIGHT, padx=(6, 0))
+        busy = (
+            self._analyzing_sources
+            or self._llm_edl_running
+            or self._storyline_running
+            or self._storyline_groups_running
+            or self._storyline_overall_running
+            or self._build_group_edls_running
+        )
+        add_btn.set_enabled(bool(member_ids) and not all_added and not busy)
+
+        narrative = str(sg.get("narrative") or "").strip()
+        if not collapsed and narrative:
+            text_width = max(120, width - 36)
+            narr_lines = self._wrap_storyline_text(narrative, self._storyline_body_font, text_width, 6)
+            tk.Label(
+                body,
+                text="\n".join(narr_lines),
+                bg=M3["surface_high"],
+                fg=M3["on_surface"],
+                font=FONTS["caption"],
+                anchor=tk.W,
+                justify=tk.LEFT,
+                height=len(narr_lines),
+                wraplength=text_width,
+            ).pack(fill=tk.X, pady=(6, 0))
+        return outer
+
+    def _build_storyline_group_card(self, group: dict[str, Any], width: int, *, indented: bool = False) -> tk.Frame:
+        if indented:
+            outer = tk.Frame(self._groups_canvas, bg=M3["surface"])
+            gutter = tk.Frame(outer, bg=M3["primary"], width=2)
+            gutter.pack(side=tk.LEFT, fill=tk.Y, padx=(8, 6))
+            frame = tk.Frame(
+                outer,
+                bg=M3["surface_container"],
+                highlightthickness=1,
+                highlightbackground=M3["outline_variant"],
+                padx=8,
+                pady=6,
+            )
+            frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+            card_width = max(224, width - 36)
+        else:
+            outer = None
+            frame = tk.Frame(
+                self._groups_canvas,
+                bg=M3["surface_container"],
+                highlightthickness=1,
+                highlightbackground=M3["outline_variant"],
+                padx=8,
+                pady=6,
+            )
+            card_width = max(240, width - 20)
         header_row = tk.Frame(frame, bg=M3["surface_container"])
         header_row.pack(fill=tk.X, pady=(0, 4))
 
@@ -1951,7 +2196,7 @@ class OSVAgentEditApp:
                     height=len(meta_lines),
                     wraplength=card_width - 16,
                 ).pack(fill=tk.X, pady=(3, 0))
-        return frame
+        return outer if indented else frame
 
     def _load_storyline_group_thumb(
         self,
@@ -1978,6 +2223,7 @@ class OSVAgentEditApp:
     def _render_storyline_groups(self, groups: list[dict[str, Any]]) -> None:
         old_top = self._groups_canvas.canvasy(0) if self._groups_canvas.winfo_exists() else 0.0
         self._storyline_groups_data = groups
+        self._storyline_display_items = self._build_storyline_display_items(groups, self._storyline_story_groups)
         for index in list(self._storyline_group_widgets):
             self._destroy_storyline_group_widget(index)
         self._groups_canvas.delete("all")
@@ -1985,11 +2231,11 @@ class OSVAgentEditApp:
         width = max(280, self._groups_canvas.winfo_width() - 16)
         self._storyline_group_canvas_width = self._groups_canvas.winfo_width()
         self._storyline_group_heights = [
-            self._storyline_group_height_estimate(group, width)
-            for group in groups
+            self._storyline_display_item_height_estimate(item, width)
+            for item in self._storyline_display_items
         ]
         self._rebuild_storyline_group_layout()
-        if not groups:
+        if not self._storyline_display_items:
             self._groups_canvas.create_text(
                 12,
                 14,
@@ -2165,6 +2411,94 @@ class OSVAgentEditApp:
             daemon=True,
         ).start()
 
+    def _group_stories_clicked(self) -> None:
+        if (
+            self._analyzing_sources
+            or self._llm_edl_running
+            or self._storyline_running
+            or self._storyline_groups_running
+            or self._storyline_overall_running
+            or self._build_group_edls_running
+        ):
+            return
+        groups = self._storyline_groups_data or (self.project.storyline_plan or {}).get("time_groups") or []
+        if not groups:
+            messagebox.showinfo("No Clip Groups", "Build storyline clip groups first.")
+            return
+        project = self.project
+        self._storyline_overall_running = True
+        self._update_storyline_buttons()
+        self._groups_progress_var.set(f"Grouping {len(groups)} clip group(s) into overall story chapters…")
+        self._global_status_var.set("Storyline: building overall story chapters…")
+        threading.Thread(
+            target=self._run_overall_story_groups_worker,
+            args=(project, [dict(g) for g in groups]),
+            daemon=True,
+        ).start()
+
+    def _run_overall_story_groups_worker(
+        self,
+        project: ProjectDocument,
+        groups: list[dict[str, Any]],
+    ) -> None:
+        overall_narrative = ""
+        story_groups: list[dict[str, Any]] | None = None
+        error: str | None = None
+        try:
+            from storyline_builder import build_overall_story_groups
+
+            def _on_progress(msg: str) -> None:
+                _debug_log(f"[OverallStory:progress] {msg}")
+                if not self._analysis_stop:
+                    self.root.after(0, lambda m=msg: (self._groups_progress_var.set(m), self._global_status_var.set(m)))
+
+            overall_narrative, story_groups = build_overall_story_groups(
+                groups,
+                **self._project_llm_kwargs(project),
+                on_progress=_on_progress,
+            )
+        except Exception as exc:
+            error = str(exc)
+            _debug_log(f"[OverallStory] EXCEPTION: {exc}")
+
+        if self._analysis_stop:
+            return
+        self.root.after(
+            0,
+            lambda p=project, ov=overall_narrative, sg=story_groups, err=error: self._finish_overall_story_groups_worker(p, ov, sg, err),
+        )
+
+    def _finish_overall_story_groups_worker(
+        self,
+        project: ProjectDocument,
+        overall_narrative: str,
+        story_groups: list[dict[str, Any]] | None,
+        error: str | None,
+    ) -> None:
+        self._storyline_overall_running = False
+        self._update_storyline_buttons()
+        if self.project is not project:
+            return
+        if error or story_groups is None:
+            msg = f"Story grouping failed: {error or 'Unknown error.'}"
+            self._groups_progress_var.set(msg)
+            self._global_status_var.set(msg)
+            return
+        self._storyline_overall_narrative = overall_narrative
+        self._storyline_story_groups = story_groups
+        plan = dict(project.storyline_plan or {})
+        plan["time_groups"] = self._storyline_groups_data
+        plan["overall_narrative"] = overall_narrative
+        plan["story_groups"] = story_groups
+        project.storyline_plan = plan
+        self._save_project_quietly()
+        if hasattr(self, "_group_stories_btn"):
+            self._group_stories_btn.set_text("Regroup Stories" if story_groups else "Group Stories")
+        if self._storyline_groups_visible:
+            self._render_storyline_groups(self._storyline_groups_data)
+        self._groups_progress_var.set(f"Grouped {len(self._storyline_groups_data)} clip group(s) into {len(story_groups)} story chapter(s).")
+        self._global_status_var.set("Story chapters ready.")
+
     def _run_storyline_groups_worker(
         self,
         project: ProjectDocument,
@@ -2172,9 +2506,11 @@ class OSVAgentEditApp:
         thumb_dir: Path,
     ) -> None:
         groups: list[dict[str, Any]] | None = None
+        overall_narrative = ""
+        story_groups: list[dict[str, Any]] = []
         error: str | None = None
         try:
-            from storyline_builder import build_storyline_groups
+            from storyline_builder import build_overall_story_groups, build_storyline_groups
 
             def _on_progress(msg: str) -> None:
                 if not self._analysis_stop:
@@ -2206,6 +2542,15 @@ class OSVAgentEditApp:
                     on_clip_done=_on_clip_done,
                     on_group_location=_on_group_location,
                 )
+            if groups:
+                try:
+                    overall_narrative, story_groups = build_overall_story_groups(
+                        groups,
+                        **self._project_llm_kwargs(project),
+                        on_progress=_on_progress,
+                    )
+                except Exception as ov_exc:
+                    _debug_log(f"[OverallStory] Non-fatal error after build_storyline_groups: {ov_exc}")
         except Exception as exc:
             error = str(exc)
 
@@ -2213,7 +2558,7 @@ class OSVAgentEditApp:
             return
         self.root.after(
             0,
-            lambda p=project, g=groups, err=error: self._finish_storyline_groups_worker(p, g, err),
+            lambda p=project, g=groups, ov=overall_narrative, sg=story_groups, err=error: self._finish_storyline_groups_worker(p, g, err, ov, sg),
         )
 
     def _update_storyline_groups_snapshot(self, project: ProjectDocument, groups: list[dict[str, Any]]) -> None:
@@ -2262,6 +2607,8 @@ class OSVAgentEditApp:
         project: ProjectDocument,
         groups: list[dict[str, Any]] | None,
         error: str | None,
+        overall_narrative: str = "",
+        story_groups: list[dict[str, Any]] | None = None,
     ) -> None:
         self._storyline_groups_running = False
         self._build_groups_btn.set_enabled(not self._analyzing_sources and not self._llm_edl_running and not self._storyline_running)
@@ -2276,13 +2623,25 @@ class OSVAgentEditApp:
             return
 
         self._storyline_groups_data = groups
+        self._storyline_overall_narrative = overall_narrative
+        self._storyline_story_groups = list(story_groups or [])
         plan = dict(project.storyline_plan or {})
         plan["time_groups"] = groups
+        plan["overall_narrative"] = overall_narrative
+        plan["story_groups"] = self._storyline_story_groups
         project.storyline_plan = plan
         self._save_project_quietly()
+        if hasattr(self, "_group_stories_btn"):
+            self._group_stories_btn.set_text("Regroup Stories" if self._storyline_story_groups else "Group Stories")
+            if self._storyline_groups_visible and groups and not self._group_stories_btn.winfo_manager():
+                self._group_stories_btn.pack(side=tk.RIGHT, padx=(0, 2))
+            self._group_stories_btn.set_enabled(bool(groups))
         if self._storyline_groups_visible:
             self._render_storyline_groups(groups)
-        self._groups_progress_var.set(f"Done: {len(groups)} group(s), {sum(len(g.get('clips') or []) for g in groups)} clip(s).")
+        story_suffix = f", {len(self._storyline_story_groups)} story chapter(s)" if self._storyline_story_groups else ""
+        self._groups_progress_var.set(
+            f"Done: {len(groups)} group(s), {sum(len(g.get('clips') or []) for g in groups)} clip(s){story_suffix}."
+        )
         self._global_status_var.set("Storyline Building complete.")
 
     def _edl_sort_datetime(self, project: ProjectDocument, doc: EDLDocument) -> datetime | None:
@@ -2644,6 +3003,7 @@ class OSVAgentEditApp:
             return
         found = self._find_group_edl(project, group_id)
         if error or updated_groups is None:
+            self._pending_group_edl_queue.clear()
             if found is not None:
                 f_idx, f_doc = found
                 if not f_doc.segments:
@@ -2721,6 +3081,11 @@ class OSVAgentEditApp:
         else:
             self._groups_progress_var.set(f"No EDL sections were produced for {group_id}; nothing was added.")
             self._global_status_var.set(f"No timeline sections produced for {group_id}.")
+
+        if self._pending_group_edl_queue:
+            next_gid = self._pending_group_edl_queue.pop(0)
+            _debug_log(f"[GroupFinish] Continuing queued story group add: next={next_gid!r} remaining={self._pending_group_edl_queue}")
+            self.root.after(0, lambda gid=next_gid: self._add_storyline_group_to_timeline(gid))
 
     def _build_storyline_clicked(self) -> None:
         if self._analyzing_sources or self._llm_edl_running or self._storyline_running:

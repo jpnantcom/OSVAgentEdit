@@ -23,6 +23,7 @@ PROMPT_FILES: dict[str, str] = {
     "group_location": "storyline_group_location.md",
     "group_draft": "storyline_group_draft.md",
     "judge_section": "storyline_judge_section.md",
+    "overall_narrative": "storyline_overall_narrative.md",
 }
 
 DEFAULT_TIME_GAP_MINUTES = 10.0
@@ -66,6 +67,27 @@ JUDGE_SECTION_SCHEMA: dict[str, Any] = {
         "beat": {"type": "STRING"},
     },
     "required": ["include", "reason", "beat"],
+}
+
+OVERALL_NARRATIVE_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "overall_narrative": {"type": "STRING"},
+        "story_groups": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {
+                    "title": {"type": "STRING"},
+                    "date_range": {"type": "STRING"},
+                    "narrative": {"type": "STRING"},
+                    "group_ids": {"type": "ARRAY", "items": {"type": "STRING"}},
+                },
+                "required": ["title", "date_range", "narrative", "group_ids"],
+            },
+        },
+    },
+    "required": ["overall_narrative", "story_groups"],
 }
 
 _FILENAME_TS_RE = re.compile(r"(\d{4})(\d{2})(\d{2})[_-]?(\d{2})(\d{2})(\d{2})")
@@ -1068,3 +1090,164 @@ def build_group_edls_from_storyline(
     if on_progress:
         on_progress(f"EDL Judge complete: built {len(edl_docs)} group EDL(s) from {total_groups} group(s).")
     return updated_groups, edl_docs
+
+
+def _parse_group_date(group: dict[str, Any]) -> datetime | None:
+    start_iso = str(group.get("start_iso") or "").strip()
+    if start_iso:
+        try:
+            return datetime.fromisoformat(start_iso.replace("Z", "")).replace(tzinfo=None)
+        except ValueError:
+            pass
+    header_time = str(group.get("header_time") or "").strip()
+    if header_time and header_time.lower() != "unknown time":
+        for fmt in ("%b %d, %H:%M", "%b %d, %H:%M:%S"):
+            try:
+                return datetime.strptime(header_time, fmt)
+            except ValueError:
+                continue
+    return None
+
+
+def _derive_story_date_range(member_groups: list[dict[str, Any]]) -> str:
+    dates = [dt for g in member_groups if (dt := _parse_group_date(g)) is not None]
+    if not dates:
+        return ""
+    first = min(dates)
+    last = max(dates)
+    if (first.month, first.day) == (last.month, last.day):
+        return f"{first.strftime('%b')} {first.day}"
+    if first.month == last.month:
+        return f"{first.strftime('%b')} {first.day}-{last.day}"
+    return f"{first.strftime('%b')} {first.day}-{last.strftime('%b')} {last.day}"
+
+
+def _format_group_summary_for_overall(group: dict[str, Any]) -> str:
+    group_id = str(group.get("group_id") or "").strip()
+    header_time = str(group.get("header_time") or "Unknown Time").strip()
+    location = str(group.get("location") or "").strip() or "Unknown location"
+    storyline = str(group.get("storyline") or "").strip()
+    lines = [f"[{group_id}] {header_time} · {location}"]
+    if storyline:
+        lines.append(f"  Storyline: {storyline}")
+    else:
+        clips = group.get("clips") or []
+        clip_notes: list[str] = []
+        for ce in clips:
+            if not isinstance(ce, dict):
+                continue
+            ev = str(ce.get("event") or "").strip()
+            if not ev or ev == "Analyzing…":
+                continue
+            extra: list[str] = []
+            lms = [str(x).strip() for x in (ce.get("landmarks") or []) if str(x).strip()]
+            if lms:
+                extra.append(f"landmarks: {', '.join(lms)}")
+            cc = str(ce.get("city_country") or "").strip()
+            if cc:
+                extra.append(cc)
+            suffix = f" ({'; '.join(extra)})" if extra else ""
+            clip_notes.append(f"  - {ev}{suffix}")
+        if clip_notes:
+            lines.extend(clip_notes)
+        else:
+            lines.append("  (no description)")
+    return "\n".join(lines)
+
+
+def build_overall_story_groups(
+    groups: list[dict[str, Any]],
+    *,
+    llm_service: LLMService | None = None,
+    provider: str = "gemini",
+    api_key: str | None = None,
+    model: str | None = None,
+    base_url: str | None = None,
+    ollama_base_url: str | None = None,
+    env_path: str | Path | None = None,
+    on_progress: Callable[[str], None] | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Send all group storylines/summaries to the LLM to produce an overall narrative and grouped story chapters."""
+    valid_groups = [g for g in groups if isinstance(g, dict) and str(g.get("group_id") or "").strip()]
+    if not valid_groups:
+        return "", []
+
+    service = _resolve_llm_service(
+        llm_service,
+        provider=provider,
+        api_key=api_key,
+        model=model,
+        base_url=base_url,
+        ollama_base_url=ollama_base_url,
+        env_path=env_path,
+    )
+    tpl = _load_prompt_template("overall_narrative")
+    if on_progress:
+        on_progress(f"Storyline: grouping {len(valid_groups)} clip group(s) into overall story chapters…")
+
+    summaries = "\n\n".join(_format_group_summary_for_overall(g) for g in valid_groups)
+    prompt = tpl.substitute(
+        group_count=str(len(valid_groups)),
+        group_summaries=summaries,
+    )
+    raw = service.generate_json(prompt, [], OVERALL_NARRATIVE_SCHEMA, timeout_sec=180)
+    overall_narrative = str(raw.get("overall_narrative") or "").strip()
+    raw_stories = raw.get("story_groups")
+    if not isinstance(raw_stories, list):
+        raw_stories = []
+
+    group_by_id = {str(g.get("group_id") or "").strip(): g for g in valid_groups}
+    ordered_ids = [str(g.get("group_id") or "").strip() for g in valid_groups]
+    order_index = {gid: i for i, gid in enumerate(ordered_ids)}
+
+    used_ids: set[str] = set()
+    story_groups: list[dict[str, Any]] = []
+    for entry in raw_stories:
+        if not isinstance(entry, dict):
+            continue
+        raw_gids = entry.get("group_ids")
+        if not isinstance(raw_gids, list):
+            continue
+        member_ids: list[str] = []
+        for gid_raw in raw_gids:
+            gid = str(gid_raw or "").strip()
+            if gid in group_by_id and gid not in used_ids:
+                used_ids.add(gid)
+                member_ids.append(gid)
+        if not member_ids:
+            continue
+        member_ids.sort(key=lambda gid: order_index.get(gid, 999999))
+        members = [group_by_id[gid] for gid in member_ids]
+        date_range = str(entry.get("date_range") or "").strip() or _derive_story_date_range(members)
+        title = str(entry.get("title") or "").strip() or (members[0].get("location") or "Story Chapter")
+        narrative = str(entry.get("narrative") or "").strip()
+        story_groups.append(
+            {
+                "story_id": f"S{len(story_groups) + 1:02d}",
+                "date_range": date_range,
+                "title": title,
+                "narrative": narrative,
+                "group_ids": member_ids,
+            }
+        )
+
+    leftover_ids = [gid for gid in ordered_ids if gid not in used_ids]
+    if leftover_ids:
+        members = [group_by_id[gid] for gid in leftover_ids]
+        story_groups.append(
+            {
+                "story_id": f"S{len(story_groups) + 1:02d}",
+                "date_range": _derive_story_date_range(members),
+                "title": "Other Moments",
+                "narrative": "",
+                "group_ids": leftover_ids,
+            }
+        )
+
+    story_groups.sort(key=lambda sg: min((order_index.get(gid, 999999) for gid in sg["group_ids"]), default=999999))
+    for idx, sg in enumerate(story_groups, start=1):
+        sg["story_id"] = f"S{idx:02d}"
+
+    if on_progress:
+        on_progress(f"Storyline: created {len(story_groups)} story group(s) from {len(valid_groups)} clip group(s).")
+    return overall_narrative, story_groups
