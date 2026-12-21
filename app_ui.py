@@ -1190,11 +1190,11 @@ class OSVAgentEditApp:
             self._scrub_after_id = None
         self.timecode_var.set(f"{self._fmt_tc(self.playhead_sec)} / {self._fmt_tc(project.total_duration_sec)}")
         self.render_status_var.set(
-            f"Pass 3 · {sample.segment_id} · f{sample.frame_index} · yaw {sample.yaw:.0f}° / pitch {sample.pitch:.0f}° / fov {sample.fov:.0f}°"
+            f"Pass {sample.pass_number} · {sample.segment_id} · f{sample.frame_index} · yaw {sample.yaw:.0f}° / pitch {sample.pitch:.0f}° / fov {sample.fov:.0f}°"
         )
         self._draw_timeline()
         self._redraw_preview_canvas()
-        self._set_llm_progress(f"Pass 3: viewing {sample.segment_id} at {sample.source_sec:.2f}s")
+        self._set_llm_progress(f"Pass {sample.pass_number}: viewing {sample.segment_id} at {sample.source_sec:.2f}s")
 
     def _queue_llm_preview_issue(self, project: ProjectDocument, segment_id: str, status: str, issue: str) -> None:
         if self._analysis_stop:
@@ -1257,6 +1257,7 @@ class OSVAgentEditApp:
                     on_progress=self._queue_llm_progress,
                     on_pass1_complete=lambda draft: self._queue_llm_draft_update(project, draft, pass1_complete=True),
                     on_edl_update=lambda draft: self._queue_llm_draft_update(project, draft),
+                    on_pass2_preview=lambda sample: self._queue_llm_preview_frame(project, sample),
                     on_preview_frame=lambda sample: self._queue_llm_preview_frame(project, sample),
                     on_pass3_result=lambda segment_id, status, issue: self._queue_llm_preview_issue(
                         project, segment_id, status, issue

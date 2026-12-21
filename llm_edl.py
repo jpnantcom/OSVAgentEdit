@@ -61,6 +61,7 @@ class PreviewSample:
     fov: float
     stab: str
     image: Image.Image
+    pass_number: int = 3
 
 
 def load_gemini_key(env_path: str | Path | None = None) -> str:
@@ -550,6 +551,41 @@ def _ensure_osv_clip(source_path: Path, clip_holder: dict[str, Any]) -> tuple[Os
     return clip, float(clip_holder.get("fps", 50.0))
 
 
+def render_pass2_midpoint_preview(
+    source_path: str | Path,
+    seg: EDLSegment,
+    clip_holder: dict[str, Any],
+) -> PreviewSample:
+    src = Path(source_path)
+    local_sec = seg.duration_sec / 2.0
+    source_sec = float(seg.in_sec) + local_sec
+    yaw, pitch, roll, fov = seg.sample_reframe(local_sec)
+    clip, fps = _ensure_osv_clip(src, clip_holder)
+    frame_index = max(0, int(round(source_sec * fps)))
+    image = clip.render_image(
+        frame_index,
+        640,
+        360,
+        yaw=yaw,
+        pitch=pitch,
+        roll=roll,
+        fov=fov,
+    ).convert("RGB")
+    return PreviewSample(
+        str(src),
+        seg.id,
+        source_sec,
+        frame_index,
+        yaw,
+        pitch,
+        roll,
+        fov,
+        seg.stab,
+        image,
+        pass_number=2,
+    )
+
+
 def build_preview_reframe_page(
     source_path: str | Path,
     seg: EDLSegment,
@@ -876,6 +912,7 @@ def generate_edl_2pass(
     on_progress: Callable[[str], None] | None = None,
     on_pass1_complete: Callable[[EDLDocument], None] | None = None,
     on_edl_update: Callable[[EDLDocument], None] | None = None,
+    on_pass2_preview: Callable[[PreviewSample], None] | None = None,
     on_preview_frame: Callable[[PreviewSample], None] | None = None,
     on_pass3_result: Callable[[str, str, str], None] | None = None,
 ) -> tuple[EDLDocument, dict[str, Any]]:
@@ -919,25 +956,38 @@ def generate_edl_2pass(
         pass1_segments = p1_res.get("segments") or []
         if not pass1_segments and on_progress:
             on_progress("Pass 2: skipped (Pass 1 selected no segments).")
-        for seg_spec in pass1_segments:
-            seg_id = str(seg_spec.get("id") or "seg")
-            if on_progress:
-                on_progress(f"Pass 2: preparing reframe samples for {seg_id}…")
-            page = build_segment_page(
-                src,
-                clip_id,
-                is_360,
-                seg_id,
-                float(seg_spec.get("in_sec") or 0.0),
-                float(seg_spec.get("out_sec") or 0.0),
-                str(seg_spec.get("beat") or seg_id),
-                work / "pass2",
-                num_samples=pass2_samples_per_segment,
-            )
-            p2_pages.append(page)
-            p2_results[seg_id] = run_pass2_reframe(key, model, seg_spec, page, on_progress=on_progress)
-            if on_edl_update:
-                on_edl_update(deepcopy(validate_and_to_edl(src, contact_card, p1_res, p2_results)))
+        preview_clip_holder: dict[str, Any] = {}
+        try:
+            for seg_spec in pass1_segments:
+                seg_id = str(seg_spec.get("id") or "seg")
+                if on_progress:
+                    on_progress(f"Pass 2: preparing reframe samples for {seg_id}…")
+                page = build_segment_page(
+                    src,
+                    clip_id,
+                    is_360,
+                    seg_id,
+                    float(seg_spec.get("in_sec") or 0.0),
+                    float(seg_spec.get("out_sec") or 0.0),
+                    str(seg_spec.get("beat") or seg_id),
+                    work / "pass2",
+                    num_samples=pass2_samples_per_segment,
+                )
+                p2_pages.append(page)
+                p2_results[seg_id] = run_pass2_reframe(key, model, seg_spec, page, on_progress=on_progress)
+                updated_edl = validate_and_to_edl(src, contact_card, p1_res, p2_results)
+                if on_edl_update:
+                    on_edl_update(deepcopy(updated_edl))
+                if on_pass2_preview:
+                    updated_seg = next((seg for seg in updated_edl.segments if seg.id == seg_id), None)
+                    if updated_seg is not None:
+                        if on_progress:
+                            on_progress(f"Pass 2: previewing {seg_id} midpoint…")
+                        on_pass2_preview(render_pass2_midpoint_preview(src, updated_seg, preview_clip_holder))
+        finally:
+            preview_clip = preview_clip_holder.get("clip")
+            if preview_clip is not None:
+                preview_clip.close()
     elif on_progress:
         on_progress("Pass 2: skipped (flat video has no 360° reframing).")
 
