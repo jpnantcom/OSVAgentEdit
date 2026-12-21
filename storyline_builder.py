@@ -1136,9 +1136,16 @@ def _derive_story_date_range(member_groups: list[dict[str, Any]]) -> str:
 def _format_group_summary_for_overall(group: dict[str, Any]) -> str:
     group_id = str(group.get("group_id") or "").strip()
     header_time = str(group.get("header_time") or "Unknown Time").strip()
-    location = str(group.get("location") or "").strip() or "Unknown location"
+    model_location = str(group.get("location") or "").strip() or "Unknown location"
+    user_location = str(group.get("user_location") or "").strip()
     storyline = str(group.get("storyline") or "").strip()
-    lines = [f"[{group_id}] {header_time} · {location}"]
+    if user_location:
+        loc_line = f"{user_location} [USER-SPECIFIED LOCATION — authoritative guideline]"
+    else:
+        loc_line = model_location
+    lines = [f"[{group_id}] {header_time} · {loc_line}"]
+    if user_location and model_location and model_location.lower() != user_location.lower():
+        lines.append(f"  Model-detected location: {model_location}")
     if storyline:
         lines.append(f"  Storyline: {storyline}")
     else:

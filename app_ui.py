@@ -1741,7 +1741,7 @@ class OSVAgentEditApp:
     def _storyline_group_height_estimate(self, group: dict[str, Any], width: int) -> float:
         card_width = max(240, width - 20)
         text_width = max(120, card_width - 16)
-        height = 12 + 32
+        height = 12 + 32 + 22
         story = str(group.get("storyline") or "").strip()
         if story:
             height += len(self._wrap_storyline_text(story, self._storyline_body_font, card_width - 12, 3)) * 14 + 6
@@ -2055,6 +2055,130 @@ class OSVAgentEditApp:
             ).pack(fill=tk.X, pady=(6, 0))
         return outer
 
+    def _set_group_user_location(self, group_id: str, location: str) -> None:
+        cleaned = str(location or "").strip()
+        target = next((g for g in self._storyline_groups_data if str(g.get("group_id") or "") == group_id), None)
+        if target is None:
+            return
+        if cleaned:
+            target["user_location"] = cleaned
+        else:
+            target.pop("user_location", None)
+        plan = dict(self.project.storyline_plan or {})
+        plan["time_groups"] = self._storyline_groups_data
+        self.project.storyline_plan = plan
+        self._save_project_quietly()
+        _debug_log(f"[GroupLocation] group_id={group_id!r} user_location={cleaned!r}")
+        if self._storyline_groups_visible:
+            self._render_storyline_groups(self._storyline_groups_data)
+
+    def _open_specify_location_dialog(self, group_id: str) -> None:
+        group = next((g for g in self._storyline_groups_data if str(g.get("group_id") or "") == group_id), None)
+        if group is None:
+            return
+        model_loc = str(group.get("location") or "").strip()
+        current_val = str(group.get("user_location") or "").strip() or model_loc
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title(f"Specify Location — {group_id}")
+        dlg.configure(bg=M3["surface_container"])
+        dlg.resizable(False, False)
+        dlg.transient(self.root)
+        dlg.grab_set()
+
+        body = tk.Frame(dlg, bg=M3["surface_container"], padx=16, pady=14)
+        body.pack(fill=tk.BOTH, expand=True)
+
+        tk.Label(
+            body,
+            text="Location (landmark, city, country)",
+            bg=M3["surface_container"],
+            fg=M3["on_surface"],
+            font=FONTS["body_bold"],
+            anchor=tk.W,
+        ).pack(fill=tk.X, pady=(0, 4))
+
+        header_time = str(group.get("header_time") or "Unknown Time")
+        hint = f"{header_time}  ·  Model detected: {model_loc or 'Unknown'}"
+        tk.Label(
+            body,
+            text=hint,
+            bg=M3["surface_container"],
+            fg=M3["on_surface_muted"],
+            font=FONTS["caption"],
+            anchor=tk.W,
+            wraplength=360,
+            justify=tk.LEFT,
+        ).pack(fill=tk.X, pady=(0, 8))
+
+        loc_var = tk.StringVar(value=current_val)
+        entry = tk.Entry(
+            body,
+            textvariable=loc_var,
+            width=48,
+            bg=M3["surface_low"],
+            fg=M3["on_surface"],
+            insertbackground=M3["on_surface"],
+            relief=tk.FLAT,
+            highlightthickness=1,
+            highlightbackground=M3["outline"],
+            highlightcolor=M3["primary"],
+            font=FONTS["body"],
+        )
+        entry.pack(fill=tk.X, ipady=5, pady=(0, 12))
+
+        def _save(_event: Any = None) -> None:
+            self._set_group_user_location(group_id, loc_var.get())
+            dlg.destroy()
+
+        def _reset() -> None:
+            self._set_group_user_location(group_id, "")
+            dlg.destroy()
+
+        btn_row = tk.Frame(body, bg=M3["surface_container"])
+        btn_row.pack(fill=tk.X)
+        MaterialButton(
+            btn_row,
+            text="Save",
+            variant="filled",
+            height=28,
+            padx=14,
+            bg=M3["surface_container"],
+            command=_save,
+        ).pack(side=tk.RIGHT, padx=(6, 0))
+        MaterialButton(
+            btn_row,
+            text="Cancel",
+            variant="text",
+            height=28,
+            padx=10,
+            bg=M3["surface_container"],
+            command=dlg.destroy,
+        ).pack(side=tk.RIGHT)
+        if group.get("user_location"):
+            MaterialButton(
+                btn_row,
+                text="Reset to model",
+                variant="tonal",
+                height=28,
+                padx=10,
+                bg=M3["surface_container"],
+                command=_reset,
+            ).pack(side=tk.LEFT)
+
+        entry.bind("<Return>", _save)
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+        dlg.update_idletasks()
+        rx = self.root.winfo_rootx()
+        ry = self.root.winfo_rooty()
+        rw = self.root.winfo_width()
+        rh = self.root.winfo_height()
+        dw = dlg.winfo_reqwidth()
+        dh = dlg.winfo_reqheight()
+        dlg.geometry(f"+{max(0, rx + (rw - dw) // 2)}+{max(0, ry + (rh - dh) // 2)}")
+        entry.focus_set()
+        entry.select_range(0, tk.END)
+
     def _build_storyline_group_card(self, group: dict[str, Any], width: int, *, indented: bool = False) -> tk.Frame:
         if indented:
             outer = tk.Frame(self._groups_canvas, bg=M3["surface"])
@@ -2085,7 +2209,10 @@ class OSVAgentEditApp:
         header_row.pack(fill=tk.X, pady=(0, 4))
 
         group_id = str(group.get("group_id") or "")
-        heading = f"{group.get('header_time') or 'Unknown Time'}  ·  {str(group.get('location') or '').strip() or '…'}"
+        model_location = str(group.get("location") or "").strip()
+        user_location = str(group.get("user_location") or "").strip()
+        display_location = user_location or model_location or "…"
+        heading = f"{group.get('header_time') or 'Unknown Time'}  ·  {display_location}"
         heading_lines = self._wrap_storyline_text(heading, self._storyline_header_font, max(100, card_width - 135), 1)
         tk.Label(
             header_row,
@@ -2113,7 +2240,14 @@ class OSVAgentEditApp:
             command=lambda gid=group_id: self._add_storyline_group_to_timeline(gid),
         )
         add_button.pack(side=tk.RIGHT, padx=(6, 0))
-        busy = self._analyzing_sources or self._llm_edl_running or self._storyline_running or self._storyline_groups_running or self._build_group_edls_running
+        busy = (
+            self._analyzing_sources
+            or self._llm_edl_running
+            or self._storyline_running
+            or self._storyline_groups_running
+            or self._storyline_overall_running
+            or self._build_group_edls_running
+        )
         btn_enabled = bool(group_id) and not already_added and not busy
         add_button.set_enabled(btn_enabled)
         _debug_log(
@@ -2122,6 +2256,38 @@ class OSVAgentEditApp:
             f"storyline={self._storyline_running} groups={self._storyline_groups_running} "
             f"build_group_edls={self._build_group_edls_running}) enabled={btn_enabled}"
         )
+
+        loc_row = tk.Frame(frame, bg=M3["surface_container"])
+        loc_row.pack(fill=tk.X, pady=(0, 4))
+        if user_location:
+            loc_text = f"Location: {user_location} (user)"
+            loc_fg = M3["success"]
+        else:
+            loc_text = f"Location: {model_location or 'Unknown'}"
+            loc_fg = M3["on_surface_dim"]
+        loc_lines = self._wrap_storyline_text(loc_text, self._storyline_body_font, max(80, card_width - 110), 1)
+        tk.Label(
+            loc_row,
+            text=loc_lines[0],
+            bg=M3["surface_container"],
+            fg=loc_fg,
+            font=("Segoe UI", 8),
+            anchor=tk.W,
+            height=1,
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        loc_link = tk.Label(
+            loc_row,
+            text="Edit location" if user_location else "Specify location",
+            bg=M3["surface_container"],
+            fg=M3["primary"],
+            font=("Segoe UI", 8, "underline"),
+            cursor="hand2",
+        )
+        loc_link.pack(side=tk.RIGHT, padx=(6, 0))
+        if group_id and not busy:
+            loc_link.bind("<Button-1>", lambda _e, gid=group_id: self._open_specify_location_dialog(gid))
+        else:
+            loc_link.configure(fg=M3["on_surface_dim"], cursor="arrow")
 
         storyline = str(group.get("storyline") or "").strip()
         if storyline:
