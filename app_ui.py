@@ -2169,6 +2169,83 @@ class OSVAgentEditApp:
         entry.focus_set()
         entry.select_range(0, tk.END)
 
+    def _set_clip_group_excluded(self, group_id: str, excluded: bool) -> None:
+        gid = str(group_id or "").strip()
+        if not gid:
+            return
+        grp = next((g for g in self._storyline_groups_data if str(g.get("group_id") or "") == gid), None)
+        if grp is None:
+            return
+        existing_excluded_sg = next(
+            (
+                sg
+                for sg in self._storyline_story_groups
+                if bool(sg.get("excluded")) and gid in [str(x).strip() for x in (sg.get("group_ids") or [])]
+            ),
+            None,
+        )
+        existing_reason = (
+            str((existing_excluded_sg or {}).get("exclude_reason") or "").strip()
+            or str(grp.get("exclude_reason") or "").strip()
+        )
+        if excluded:
+            reason = existing_reason or "User Removed"
+            grp["excluded"] = True
+            grp["exclude_reason"] = reason
+            if existing_excluded_sg is not None:
+                existing_excluded_sg["exclude_reason"] = reason
+                ex_story_id = str(existing_excluded_sg.get("story_id") or "").strip()
+            else:
+                updated_story_groups: list[dict[str, Any]] = []
+                for sg in self._storyline_story_groups:
+                    if not isinstance(sg, dict):
+                        continue
+                    if sg.get("excluded"):
+                        updated_story_groups.append(sg)
+                        continue
+                    new_ids = [str(x).strip() for x in (sg.get("group_ids") or []) if str(x).strip() != gid]
+                    if new_ids:
+                        sg["group_ids"] = new_ids
+                        updated_story_groups.append(sg)
+                header_time = str(grp.get("header_time") or "").strip()
+                date_range = header_time.split(",", 1)[0].strip() if header_time else ""
+                title = str(grp.get("user_location") or grp.get("location") or header_time or gid).strip()
+                existing_ids = {str(sg.get("story_id") or "") for sg in updated_story_groups}
+                ex_story_id = f"SX_{gid}"
+                suffix = 1
+                while ex_story_id in existing_ids:
+                    suffix += 1
+                    ex_story_id = f"SX_{gid}_{suffix}"
+                updated_story_groups.append(
+                    {
+                        "story_id": ex_story_id,
+                        "date_range": date_range,
+                        "title": title,
+                        "narrative": "",
+                        "group_ids": [gid],
+                        "excluded": True,
+                        "exclude_reason": reason,
+                    }
+                )
+                order_index = {
+                    str(g.get("group_id") or ""): idx
+                    for idx, g in enumerate(self._storyline_groups_data)
+                }
+                updated_story_groups.sort(
+                    key=lambda sg: min((order_index.get(str(x).strip(), 999999) for x in (sg.get("group_ids") or [])), default=999999)
+                )
+                self._storyline_story_groups = updated_story_groups
+            if ex_story_id:
+                self._collapsed_story_groups.add(ex_story_id)
+            plan = dict(self.project.storyline_plan or {})
+            plan["time_groups"] = self._storyline_groups_data
+            plan["story_groups"] = self._storyline_story_groups
+            self.project.storyline_plan = plan
+            self._save_project_quietly()
+            _debug_log(f"[ClipGroupExclude] group_id={gid!r} excluded=True reason={reason!r} story_id={ex_story_id!r}")
+            if self._storyline_groups_visible:
+                self._render_storyline_groups(self._storyline_groups_data)
+
     def _build_storyline_group_card(self, group: dict[str, Any], width: int, *, indented: bool = False) -> tk.Frame:
         if indented:
             outer = tk.Frame(self._groups_canvas, bg=M3["surface"])
@@ -2199,11 +2276,16 @@ class OSVAgentEditApp:
         header_row.pack(fill=tk.X, pady=(0, 4))
 
         group_id = str(group.get("group_id") or "")
+        is_excluded_group = bool(group.get("excluded")) or any(
+            bool(sg.get("excluded")) and group_id in [str(x).strip() for x in (sg.get("group_ids") or [])]
+            for sg in self._storyline_story_groups
+        )
         model_location = str(group.get("location") or "").strip()
         user_location = str(group.get("user_location") or "").strip()
         display_location = user_location or model_location or "…"
         heading = f"{group.get('header_time') or 'Unknown Time'}  ·  {display_location}"
-        heading_lines = self._wrap_storyline_text(heading, self._storyline_header_font, max(100, card_width - 135), 1)
+        heading_pad = 135 if is_excluded_group else 195
+        heading_lines = self._wrap_storyline_text(heading, self._storyline_header_font, max(90, card_width - heading_pad), 1)
         tk.Label(
             header_row,
             text=heading_lines[0],
@@ -2240,6 +2322,18 @@ class OSVAgentEditApp:
         )
         btn_enabled = bool(group_id) and not already_added and not busy
         add_button.set_enabled(btn_enabled)
+        if not is_excluded_group:
+            exclude_button = MaterialButton(
+                header_row,
+                text="Exclude",
+                variant="outlined",
+                height=26,
+                padx=8,
+                bg=M3["surface_container"],
+                command=lambda gid=group_id: self._set_clip_group_excluded(gid, True),
+            )
+            exclude_button.pack(side=tk.RIGHT, padx=(6, 0))
+            exclude_button.set_enabled(bool(group_id) and not busy)
         _debug_log(
             f"[GroupCard] group_id={group_id!r} already_added={already_added} adding={adding} "
             f"busy={busy} (analyzing={self._analyzing_sources} llm_edl={self._llm_edl_running} "
