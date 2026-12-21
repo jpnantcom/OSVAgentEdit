@@ -232,6 +232,7 @@ class OSVAgentEditApp:
         self._storyline_running = False
         self._storyline_groups_running = False
         self._build_group_edls_running = False
+        self._active_group_edl_id: str | None = None
         self._storyline_groups_visible = False
         self._storyline_group_photos: dict[str, ImageTk.PhotoImage] = {}
         self._storyline_groups_data: list[dict[str, Any]] = []
@@ -480,43 +481,6 @@ class OSVAgentEditApp:
         )
         self._storyline_progress_bar = MaterialProgressBar(self._sb_content, height=3, bg=M3["surface"])
 
-        sl_btns = tk.Frame(self._sb_content, bg=M3["surface"])
-        sl_btns.pack(fill=tk.X, pady=(8, 0))
-        self._build_storyline_btn = MaterialButton(
-            sl_btns,
-            text="Build Storyline",
-            variant="filled",
-            height=32,
-            padx=10,
-            bg=M3["surface"],
-            command=self._build_storyline_clicked,
-        )
-        self._build_storyline_btn.pack(fill=tk.X, pady=(0, 4))
-        draft_row = tk.Frame(sl_btns, bg=M3["surface"])
-        draft_row.pack(fill=tk.X)
-        self._gen_draft_edl_btn = MaterialButton(
-            draft_row,
-            text="Generate EDL",
-            variant="tonal",
-            height=28,
-            padx=8,
-            bg=M3["surface"],
-            command=self._generate_selected_draft_edl,
-        )
-        self._gen_draft_edl_btn.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
-        self._gen_all_drafts_btn = MaterialButton(
-            draft_row,
-            text="Generate All Drafts",
-            variant="outlined",
-            height=28,
-            padx=8,
-            bg=M3["surface"],
-            command=self._generate_all_drafts_clicked,
-        )
-        self._gen_all_drafts_btn.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        self._gen_draft_edl_btn.set_enabled(False)
-        self._gen_all_drafts_btn.set_enabled(False)
-
         self._sb_lock = tk.Frame(self._sb_body, bg=M3["surface"], padx=24, pady=24)
         tk.Label(self._sb_lock, text="Analyzing Sources", bg=M3["surface"], fg=M3["on_surface"], font=FONTS["title"]).pack(pady=(60, 6))
         self._sb_lock_msg = tk.Label(self._sb_lock, text="Storyboard unlocks once every clip finishes analysis.", bg=M3["surface"], fg=M3["on_surface_muted"], font=FONTS["caption"], wraplength=240, justify=tk.CENTER)
@@ -546,18 +510,6 @@ class OSVAgentEditApp:
         self._groups_canvas.configure(yscrollcommand=groups_scroll.set)
         self._groups_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         groups_scroll.pack(side=tk.RIGHT, fill=tk.Y)
-        self._build_group_edls_btn = MaterialButton(
-            self._sb_groups,
-            text="Build Timeline EDL",
-            variant="filled",
-            height=34,
-            padx=10,
-            bg=M3["surface"],
-            command=self._build_group_edls_clicked,
-        )
-        self._build_group_edls_btn.pack(fill=tk.X, pady=(8, 0))
-        self._build_group_edls_btn.set_enabled(False)
-
         self._sb_contact = tk.Frame(self._sb_body, bg=M3["surface"])
         self._llm_progress_var = tk.StringVar(value="")
         self._llm_progress_label = tk.Label(
@@ -585,7 +537,7 @@ class OSVAgentEditApp:
         )
         self._add_contact_sheet_btn.set_enabled(False)
 
-        # --- BOTTOM: TWO-TRACK TIMELINE (Clip Overview + EDL View) ---
+        # --- BOTTOM: STORYLINE TIMELINE ---
         tl_panel = tk.Frame(main_vpane, bg=M3["surface_container"], highlightthickness=1, highlightbackground=M3["outline_variant"])
         main_vpane.add(tl_panel, minsize=225, height=245)
 
@@ -611,6 +563,7 @@ class OSVAgentEditApp:
             on_seek=self._set_playhead,
             on_segment_trimmed=self._on_timeline_segment_trimmed,
             on_toggle_section_included=self._toggle_section_included,
+            show_edl_view=False,
         )
         self.timeline_view.pack(fill=tk.BOTH, expand=True, padx=1, pady=1)
 
@@ -653,6 +606,8 @@ class OSVAgentEditApp:
         self._analysis_current_path = ""
         self._analysis_step_msg = ""
         self._active_storyboard_source_idx = None
+        saved_groups = (self.project.storyline_plan or {}).get("time_groups") or []
+        self._storyline_groups_data = list(saved_groups) if isinstance(saved_groups, list) else []
         self._set_blocked(False)
         self._working_folder_var.set(self.project.working_folder or "No folder selected")
         self._rebuild_sources_grid()
@@ -767,6 +722,7 @@ class OSVAgentEditApp:
         if blocked:
             self._sb_content.pack_forget()
             self._sb_contact.pack_forget()
+            self._sb_groups.pack_forget()
             self._sb_lock.pack(fill=tk.BOTH, expand=True)
         else:
             self._sb_lock.pack_forget()
@@ -888,20 +844,7 @@ class OSVAgentEditApp:
         self._add_contact_sheet_btn.set_enabled(bool(events) and not self._analyzing_sources and not self._llm_edl_running)
 
     def _show_global_storyboard(self) -> None:
-        if self._analyzing_sources:
-            return
-        self._active_storyboard_source_idx = None
-        self._sb_contact.pack_forget()
-        self._sb_groups.pack_forget()
-        self._sb_lock.pack_forget()
-        self._storyline_groups_visible = False
-        self._sb_title_var.set("STORYBOARD")
-        self._sb_back_btn.pack_forget()
-        self._rm_edl_btn.pack(side=tk.RIGHT)
-        self._build_groups_btn.set_text("Storyline")
-        self._build_groups_btn.pack(side=tk.RIGHT, padx=(0, 4))
-        self._sb_content.pack(fill=tk.BOTH, expand=True)
-        self._update_storyline_buttons()
+        self._show_storyline_groups_panel()
 
     def _reanalyze_selected_source(self) -> None:
         if self._analyzing_sources:
@@ -1537,20 +1480,11 @@ class OSVAgentEditApp:
         return None
 
     def _update_storyline_buttons(self) -> None:
-        if not hasattr(self, "_build_storyline_btn"):
+        if not hasattr(self, "_build_groups_btn"):
             return
-        busy = self._analyzing_sources or self._llm_edl_running or self._storyline_running
-        has_ready = any(s.status in ("ready", "ready_warn") for s in self.project.sources)
-        self._build_storyline_btn.set_enabled(has_ready and not busy)
-
-        has_draft_sel = False
-        if 0 <= self.selected_edl_idx < len(self.project.edls):
-            d = self.project.edls[self.selected_edl_idx]
-            has_draft_sel = d.schema_kind == "storyline_clip" and not d.segments
-        self._gen_draft_edl_btn.set_enabled(has_draft_sel and not busy)
-
-        has_any_draft = any(d.schema_kind == "storyline_clip" and not d.segments for d in self.project.edls)
-        self._gen_all_drafts_btn.set_enabled(has_any_draft and not busy)
+        busy = self._analyzing_sources or self._llm_edl_running or self._storyline_running or self._storyline_groups_running or self._build_group_edls_running
+        has_sources = bool(self.project.sources)
+        self._build_groups_btn.set_enabled(has_sources and not busy)
 
     def _set_storyline_progress(self, message: str, fraction: float | None = None, color: str | None = None) -> None:
         self._storyline_progress_var.set(message)
@@ -1588,13 +1522,12 @@ class OSVAgentEditApp:
         self._rm_edl_btn.pack_forget()
         self._sb_back_btn.pack_forget()
         self._build_groups_btn.pack_forget()
-        self._sb_back_btn.pack(side=tk.RIGHT)
-        self._build_groups_btn.set_text("Regenerate")
+        groups = self._storyline_groups_data or self.project.storyline_plan.get("time_groups") or []
+        self._build_groups_btn.set_text("Regenerate" if groups else "Storyline")
         self._build_groups_btn.pack(side=tk.RIGHT, padx=(0, 4))
         self._sb_groups.pack(fill=tk.BOTH, expand=True)
-        groups = self._storyline_groups_data or self.project.storyline_plan.get("time_groups") or []
         busy = self._analyzing_sources or self._llm_edl_running or self._storyline_running or self._storyline_groups_running or self._build_group_edls_running
-        self._build_group_edls_btn.set_enabled(bool(groups) and not busy)
+        self._build_groups_btn.set_enabled(bool(self.project.sources) and not busy)
         self._render_storyline_groups(groups)
 
     def _render_storyline_groups(self, groups: list[dict[str, Any]]) -> None:
@@ -1625,16 +1558,38 @@ class OSVAgentEditApp:
                 pady=6,
             )
             grp_frame.pack(fill=tk.X, pady=(0, 8))
+            header_row = tk.Frame(grp_frame, bg=M3["surface_container"])
+            header_row.pack(fill=tk.X, pady=(0, 4))
             tk.Label(
-                grp_frame,
+                header_row,
                 text=header_text,
                 bg=M3["surface_container"],
                 fg=M3["primary"],
                 font=FONTS["body_bold"],
                 anchor=tk.W,
                 justify=tk.LEFT,
-                wraplength=265,
-            ).pack(fill=tk.X, pady=(0, 4))
+                wraplength=165,
+            ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+            group_id = str(grp.get("group_id") or "")
+            already_added = any(
+                doc.schema_kind == "storyline_group_edl"
+                and isinstance(doc.raw, dict)
+                and str(doc.raw.get("group_id") or "") == group_id
+                for doc in self.project.edls
+            )
+            adding = self._active_group_edl_id == group_id
+            add_button = MaterialButton(
+                header_row,
+                text="Added" if already_added else ("Adding…" if adding else "Add to Timeline"),
+                variant="tonal" if already_added else "filled",
+                height=26,
+                padx=8,
+                bg=M3["surface_container"],
+                command=lambda gid=group_id: self._add_storyline_group_to_timeline(gid),
+            )
+            add_button.pack(side=tk.RIGHT, padx=(6, 0))
+            busy = self._analyzing_sources or self._llm_edl_running or self._storyline_running or self._storyline_groups_running or self._build_group_edls_running
+            add_button.set_enabled(bool(group_id) and not already_added and not busy)
 
             storyline_text = str(grp.get("storyline") or "").strip()
             if storyline_text:
@@ -1846,6 +1801,7 @@ class OSVAgentEditApp:
     ) -> None:
         self._storyline_groups_running = False
         self._build_groups_btn.set_enabled(not self._analyzing_sources and not self._llm_edl_running and not self._storyline_running)
+        self._build_groups_btn.set_text("Regenerate" if groups else "Storyline")
         self._rm_edl_btn.set_enabled(not self._analyzing_sources and not self._llm_edl_running and not self._storyline_running)
         if self.project is not project:
             return
@@ -1862,11 +1818,10 @@ class OSVAgentEditApp:
         self._save_project_quietly()
         if self._storyline_groups_visible:
             self._render_storyline_groups(groups)
-        self._build_group_edls_btn.set_enabled(bool(groups))
         self._groups_progress_var.set(f"Done: {len(groups)} group(s), {sum(len(g.get('clips') or []) for g in groups)} clip(s).")
         self._global_status_var.set("Storyline Building complete.")
 
-    def _build_group_edls_clicked(self) -> None:
+    def _add_storyline_group_to_timeline(self, group_id: str) -> None:
         if (
             self._analyzing_sources
             or self._llm_edl_running
@@ -1876,29 +1831,30 @@ class OSVAgentEditApp:
         ):
             return
         groups = self._storyline_groups_data or self.project.storyline_plan.get("time_groups") or []
-        if not groups:
-            messagebox.showinfo("No Storyline Groups", "Run Storyline first to build time groups.")
+        group = next((g for g in groups if str(g.get("group_id") or "") == group_id), None)
+        if group is None:
             return
-        if self.project.edls:
-            ok = messagebox.askyesno(
-                "Replace Timeline?",
-                f"Judging storyline groups will replace the {len(self.project.edls)} existing EDL(s) on the timeline.\n\nContinue?",
-            )
-            if not ok:
-                return
+        if any(
+            doc.schema_kind == "storyline_group_edl"
+            and isinstance(doc.raw, dict)
+            and str(doc.raw.get("group_id") or "") == group_id
+            for doc in self.project.edls
+        ):
+            return
 
         project = self.project
         sources = list(project.sources)
         self._build_group_edls_running = True
-        self._build_group_edls_btn.set_enabled(False)
+        self._active_group_edl_id = group_id
         self._build_groups_btn.set_enabled(False)
-        self._rm_edl_btn.set_enabled(False)
-        self._groups_progress_var.set(f"Drafting storylines & judging sections for {len(groups)} group(s)…")
+        self._groups_progress_var.set(f"Drafting storyline & judging sections for {group_id}…")
         self._global_status_var.set("Storyline EDL Judge: starting…")
+        if self._storyline_groups_visible:
+            self._render_storyline_groups(groups)
 
         threading.Thread(
             target=self._run_group_edls_worker,
-            args=(project, groups, sources),
+            args=(project, [group], sources, group_id),
             daemon=True,
         ).start()
 
@@ -1907,6 +1863,7 @@ class OSVAgentEditApp:
         project: ProjectDocument,
         groups: list[dict[str, Any]],
         sources: list[SourceMediaItem],
+        group_id: str,
     ) -> None:
         updated_groups: list[dict[str, Any]] | None = None
         edl_docs: list[EDLDocument] = []
@@ -1936,7 +1893,7 @@ class OSVAgentEditApp:
             return
         self.root.after(
             0,
-            lambda p=project, ug=updated_groups, edls=edl_docs, err=error: self._finish_group_edls_worker(p, ug, edls, err),
+            lambda p=project, gid=group_id, ug=updated_groups, edls=edl_docs, err=error: self._finish_group_edls_worker(p, gid, ug, edls, err),
         )
 
     def _apply_group_storyline(self, project: ProjectDocument, group_id: str, storyline: str) -> None:
@@ -1952,38 +1909,59 @@ class OSVAgentEditApp:
     def _finish_group_edls_worker(
         self,
         project: ProjectDocument,
+        group_id: str,
         updated_groups: list[dict[str, Any]] | None,
         edl_docs: list[EDLDocument],
         error: str | None,
     ) -> None:
         self._build_group_edls_running = False
-        busy = self._analyzing_sources or self._llm_edl_running or self._storyline_running or self._storyline_groups_running
-        self._build_groups_btn.set_enabled(not busy)
-        self._rm_edl_btn.set_enabled(not busy)
-        self._build_group_edls_btn.set_enabled(not busy and bool(updated_groups or self._storyline_groups_data))
+        self._active_group_edl_id = None
+        self._update_storyline_buttons()
         if self.project is not project:
             return
         if error or updated_groups is None:
             msg = f"EDL Judge failed: {error or 'Unknown error.'}"
             self._groups_progress_var.set(msg)
             self._global_status_var.set(msg)
+            if self._storyline_groups_visible:
+                self._render_storyline_groups(self._storyline_groups_data)
             return
 
-        self._storyline_groups_data = updated_groups
+        updated_by_id = {str(g.get("group_id") or ""): g for g in updated_groups}
+        self._storyline_groups_data = [
+            updated_by_id.get(str(group.get("group_id") or ""), group)
+            for group in self._storyline_groups_data
+        ]
         plan = dict(project.storyline_plan or {})
-        plan["time_groups"] = updated_groups
+        plan["time_groups"] = self._storyline_groups_data
         project.storyline_plan = plan
-        project.edls = edl_docs
-        self.selected_edl_idx = 0 if edl_docs else -1
-        self.selected_sec_idx = 0 if (edl_docs and edl_docs[0].segments) else -1
+        existing_group_ids = {
+            str(doc.raw.get("group_id") or "")
+            for doc in project.edls
+            if doc.schema_kind == "storyline_group_edl" and isinstance(doc.raw, dict)
+        }
+        new_docs = [
+            doc for doc in edl_docs
+            if not isinstance(doc.raw, dict) or str(doc.raw.get("group_id") or "") not in existing_group_ids
+        ]
+        first_new_idx = len(project.edls)
+        project.edls.extend(new_docs)
+        if new_docs:
+            self.selected_edl_idx = first_new_idx
+            self.selected_sec_idx = 0 if new_docs[0].segments else -1
+            self.playhead_sec = 0.0
         self._save_project_quietly()
         self._refresh_tree()
         self._draw_timeline()
         if self._storyline_groups_visible:
-            self._render_storyline_groups(updated_groups)
-        total_segs = sum(len(d.segments) for d in edl_docs)
-        self._groups_progress_var.set(f"Timeline EDL built: {len(edl_docs)} group EDL(s), {total_segs} included section(s).")
-        self._global_status_var.set(f"Built {len(edl_docs)} group EDL(s) from storyline groups.")
+            self._render_storyline_groups(self._storyline_groups_data)
+        if new_docs:
+            total_segs = sum(len(d.segments) for d in new_docs)
+            self._groups_progress_var.set(f"Added {group_id} to the timeline ({total_segs} section(s)).")
+            self._global_status_var.set(f"Added {group_id} to the timeline.")
+        else:
+            self._groups_progress_var.set(f"No EDL sections were produced for {group_id}; nothing was added.")
+            self._global_status_var.set(f"No timeline sections produced for {group_id}.")
 
     def _build_storyline_clicked(self) -> None:
         if self._analyzing_sources or self._llm_edl_running or self._storyline_running:

@@ -29,27 +29,21 @@ Top region is a horizontally divided pane with three zones; the bottom region is
 - Controls: yaw, pitch, FOV, stabilization, output size, proxy preference, and segment keyframe add/remove.
 - During source analysis, the current clip thumbnail is dimmed and progress text is overlaid.
 
-### Storyboard — right
+### Storyline — right
 
-Two mutually exclusive views:
-
-- **Project EDL overview:** Tree of EDL documents and their segments, selection/details, and Remove action.
-- **Source Contact Sheet:** Heading `Contact Sheet for <clip>`, scrollable event sections with a colored title combining capture time, clip offset, and dialog/silence label, thumbnails, an **↑ Storyboard** return action, and a full-width **Add To Timeline** action. No thumbnail reload control or ready-count status is displayed; each event's frame-group card is the outer visual block.
-- **Add To Timeline execution:** Runs the Gemini EDL pipeline on a worker thread and shows its status/progress below the Contact Sheet, beside the bottom action. The Pass 1 draft appears immediately in the main timeline, which remains visible but locked. After each Pass 2 reframe, the preview moves to the section midpoint with that exact reframe. During Pass 3, the preview follows each sample and overlays the model's issue description. Failures remain inline and change the action to **Retry** without a popup.
+- The Storyline groups are the primary panel when a project opens and when returning from a source Contact Sheet. **Storyline** creates groups; **Regenerate** rebuilds them.
+- Each group card shows its time/location, generated storyline, clips, and an **Add to Timeline** action aligned at the right of the group header. Adding a group drafts and judges only that group's sections, appends one group EDL without replacing existing timeline items, and changes the action to **Added**.
+- Clicking a source card opens its Contact Sheet with the existing full-width **Add To Timeline** per-source action and an **↑ Storyboard** return action. The contact-sheet EDL pipeline continues to show progress inline and preserves its Pass 1/2/3 preview behavior.
 
 The Contact Sheet renderer shows four yaw views for 360 media. Flat-media speech events show representative frames; flat silence uses one-second samples grouped in four-second blocks. The lower Add action is disabled when the source has no events.
 
 ### Timeline — bottom
 
-`DualTrackTimeline` has:
-
-- **Clip Overview:** Fixed-width thumbnail card per EDL, click to select/inspect, drag to reorder. A horizontal scrollbar below the card row navigates projects with many EDLs.
-- **EDL View:** Selected EDL slices, time ruler, keyframe markers, click/scrub, and drag-edge trim/extend. A separate horizontal scrollbar below the track navigates long EDLs; trimming is constrained by known source duration, or a bounded extension when duration is unavailable.
-- Transport controls step/jump the playhead in seconds or frames.
+`DualTrackTimeline` presents the Storyline timeline as fixed-width thumbnail cards, one per added group EDL. Click selects a group and drag reorders groups; the old EDL View track is not shown. Transport controls step/jump the playhead in seconds or frames.
 
 ## UI State / Callback Rules
 
 - Global source and EDL indices are owned by `OSVAgentEditApp`; view components report user actions rather than mutating the project directly.
-- Storyboard source detail is tracked separately from selected EDL/segment state. The back button restores the global project EDL view.
+- Storyline group state is stored in `project.storyline_plan["time_groups"]`; group EDL additions append to `project.edls`. Source Contact Sheet detail is tracked separately and its back button restores the Storyline panel.
 - When analysis is active, callback handlers must respect `_analyzing_sources`; the Storyboard displays its analysis lock and timeline canvases display locked state.
 - Background work communicates with Tk through `root.after(...)`. `ContactSheetView` uses a generation counter to discard stale asynchronous thumbnail completions when the selected source changes.

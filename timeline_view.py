@@ -38,6 +38,7 @@ class DualTrackTimeline(tk.Frame):
         on_seek: Callable[[float], None],
         on_segment_trimmed: Callable[[int, int], None],
         on_toggle_section_included: Callable[[int, int], None] | None = None,
+        show_edl_view: bool = False,
     ) -> None:
         super().__init__(parent, bg=M3["surface"])
         self._get_project = get_project
@@ -48,6 +49,7 @@ class DualTrackTimeline(tk.Frame):
         self._on_seek = on_seek
         self._on_segment_trimmed = on_segment_trimmed
         self._on_toggle_section_included = on_toggle_section_included
+        self._show_edl_view = show_edl_view
 
         self._blocked = False
         self._selected_edl_idx = -1
@@ -75,12 +77,12 @@ class DualTrackTimeline(tk.Frame):
         top_hdr.pack(fill=tk.X)
         tk.Label(
             top_hdr,
-            text="CLIP OVERVIEW",
+            text="STORYLINE TIMELINE",
             bg=M3["surface_low"],
             fg=M3["on_surface_dim"],
             font=("Segoe UI", 7, "bold"),
         ).pack(side=tk.LEFT)
-        self._top_hint_var = tk.StringVar(value="Click to open EDL  ·  Drag to reorder")
+        self._top_hint_var = tk.StringVar(value="Click to select  ·  Drag to reorder")
         tk.Label(
             top_hdr,
             textvariable=self._top_hint_var,
@@ -97,50 +99,50 @@ class DualTrackTimeline(tk.Frame):
             command=self._top_canvas.xview,
         )
         self._top_canvas.configure(xscrollcommand=self._top_scroll.set)
-        self._top_canvas.pack(fill=tk.X, expand=False)
+        self._top_canvas.pack(fill=tk.BOTH, expand=True)
         self._top_scroll.pack(fill=tk.X)
         self._top_canvas.bind("<Configure>", lambda _e: self.redraw())
         self._top_canvas.bind("<ButtonPress-1>", self._on_top_press)
         self._top_canvas.bind("<B1-Motion>", self._on_top_drag)
         self._top_canvas.bind("<ButtonRelease-1>", self._on_top_release)
 
-        make_hairline(self, "h").pack(fill=tk.X)
+        if self._show_edl_view:
+            make_hairline(self, "h").pack(fill=tk.X)
 
-        # Bottom track header
-        bot_hdr = tk.Frame(self, bg=M3["surface_low"], padx=14, pady=3)
-        bot_hdr.pack(fill=tk.X)
-        self._bot_title_var = tk.StringVar(value="EDL VIEW")
-        tk.Label(
-            bot_hdr,
-            textvariable=self._bot_title_var,
-            bg=M3["surface_low"],
-            fg=M3["on_surface_dim"],
-            font=("Segoe UI", 7, "bold"),
-        ).pack(side=tk.LEFT)
-        self._bot_hint_var = tk.StringVar(value="Select a clip above to view slices & keyframes")
-        tk.Label(
-            bot_hdr,
-            textvariable=self._bot_hint_var,
-            bg=M3["surface_low"],
-            fg=M3["on_surface_dim"],
-            font=("Segoe UI", 7),
-        ).pack(side=tk.RIGHT)
+            bot_hdr = tk.Frame(self, bg=M3["surface_low"], padx=14, pady=3)
+            bot_hdr.pack(fill=tk.X)
+            self._bot_title_var = tk.StringVar(value="EDL VIEW")
+            tk.Label(
+                bot_hdr,
+                textvariable=self._bot_title_var,
+                bg=M3["surface_low"],
+                fg=M3["on_surface_dim"],
+                font=("Segoe UI", 7, "bold"),
+            ).pack(side=tk.LEFT)
+            self._bot_hint_var = tk.StringVar(value="Select a clip above to view slices & keyframes")
+            tk.Label(
+                bot_hdr,
+                textvariable=self._bot_hint_var,
+                bg=M3["surface_low"],
+                fg=M3["on_surface_dim"],
+                font=("Segoe UI", 7),
+            ).pack(side=tk.RIGHT)
 
-        self._bot_canvas = tk.Canvas(self, height=96, bg=M3["surface"], highlightthickness=0, bd=0)
-        self._bot_scroll = ttk.Scrollbar(
-            self,
-            orient=tk.HORIZONTAL,
-            style="M3.Horizontal.TScrollbar",
-            command=self._bot_canvas.xview,
-        )
-        self._bot_canvas.configure(xscrollcommand=self._bot_scroll.set)
-        self._bot_canvas.pack(fill=tk.BOTH, expand=True)
-        self._bot_scroll.pack(fill=tk.X)
-        self._bot_canvas.bind("<Configure>", lambda _e: self.redraw())
-        self._bot_canvas.bind("<Motion>", self._on_bot_hover)
-        self._bot_canvas.bind("<ButtonPress-1>", self._on_bot_press)
-        self._bot_canvas.bind("<B1-Motion>", self._on_bot_drag)
-        self._bot_canvas.bind("<ButtonRelease-1>", self._on_bot_release)
+            self._bot_canvas = tk.Canvas(self, height=96, bg=M3["surface"], highlightthickness=0, bd=0)
+            self._bot_scroll = ttk.Scrollbar(
+                self,
+                orient=tk.HORIZONTAL,
+                style="M3.Horizontal.TScrollbar",
+                command=self._bot_canvas.xview,
+            )
+            self._bot_canvas.configure(xscrollcommand=self._bot_scroll.set)
+            self._bot_canvas.pack(fill=tk.BOTH, expand=True)
+            self._bot_scroll.pack(fill=tk.X)
+            self._bot_canvas.bind("<Configure>", lambda _e: self.redraw())
+            self._bot_canvas.bind("<Motion>", self._on_bot_hover)
+            self._bot_canvas.bind("<ButtonPress-1>", self._on_bot_press)
+            self._bot_canvas.bind("<B1-Motion>", self._on_bot_drag)
+            self._bot_canvas.bind("<ButtonRelease-1>", self._on_bot_release)
 
     def set_state(
         self,
@@ -150,10 +152,10 @@ class DualTrackTimeline(tk.Frame):
         selected_sec_idx: int,
         playhead_sec: float,
     ) -> None:
-        if selected_edl_idx != self._selected_edl_idx:
+        if self._show_edl_view and selected_edl_idx != self._selected_edl_idx:
             self._bot_canvas.xview_moveto(0.0)
         self._blocked = blocked
-        self._top_hint_var.set("Locked during analysis" if blocked else "Click to open EDL  ·  Drag to reorder")
+        self._top_hint_var.set("Locked during analysis" if blocked else "Click to select  ·  Drag to reorder")
         self._selected_edl_idx = selected_edl_idx
         self._selected_sec_idx = selected_sec_idx
         self._playhead_sec = playhead_sec
@@ -161,7 +163,8 @@ class DualTrackTimeline(tk.Frame):
 
     def redraw(self) -> None:
         self._draw_top()
-        self._draw_bottom()
+        if self._show_edl_view:
+            self._draw_bottom()
 
     def _source_duration_for(self, seg: EDLSegment) -> float | None:
         proj = self._get_project()
@@ -360,7 +363,7 @@ class DualTrackTimeline(tk.Frame):
             self._draw_top()
             return
 
-        # Plain click: select clip to show Bottom EDL View
+        # Plain click selects the timeline item.
         self._on_select_edl(from_idx)
 
     # ==================================================================
