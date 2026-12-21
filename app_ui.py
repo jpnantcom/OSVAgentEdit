@@ -16,6 +16,7 @@ from PIL import Image, ImageTk
 from contact_card import build_contact_card
 from contact_sheet_view import ContactSheetView
 from edl_model import EDLDocument, EDLSegment, load_edl
+from edl_player import EDLPlayer, PlaybackFrame, next_segment_start, prev_segment_start
 from osv_renderer import OpenOSVRenderer, RenderRequest, RenderResult
 from project_store import (
     ProjectDocument,
@@ -259,6 +260,17 @@ class OSVAgentEditApp:
         self._saved_tick_id: str | None = None
 
         self.renderer = OpenOSVRenderer(on_result=self._on_render_result_bg)
+        self._playback_frame_lock = threading.Lock()
+        self._latest_playback_frame: PlaybackFrame | None = None
+        self._playback_paint_pending = False
+        self.player = EDLPlayer(
+            renderer=self.renderer,
+            get_project=lambda: self.project,
+            get_render_options=lambda: (self.size_var.get(), self.use_proxy_var.get()),
+            on_frame=self._on_playback_frame_bg,
+            on_state=self._on_playback_state_bg,
+            on_error=self._on_playback_error_bg,
+        )
 
         self._root_container = tk.Frame(self.root, bg=M3["bg"])
         self._root_container.pack(fill=tk.BOTH, expand=True)
@@ -278,6 +290,7 @@ class OSVAgentEditApp:
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.bind("<Left>", lambda _e: self._on_key_step(-1.0))
         self.root.bind("<Right>", lambda _e: self._on_key_step(1.0))
+        self.root.bind("<space>", self._on_space_toggle_playback)
         self.root.bind("<Control-o>", lambda _e: self._open_project_dialog())
         self.root.bind("<Control-s>", lambda _e: self._save_project())
 
@@ -435,6 +448,19 @@ class OSVAgentEditApp:
         MaterialButton(kf_btns, text="- KF", variant="outlined", height=26, padx=10, bg=M3["surface"], command=self._remove_keyframe).pack(side=tk.LEFT)
         for c in range(3):
             ctrl.columnconfigure(c, weight=1)
+
+        playback_bar = tk.Frame(self._preview_pane, bg=M3["surface"], pady=4)
+        playback_bar.pack(fill=tk.X)
+        playback_btns = tk.Frame(playback_bar, bg=M3["surface"])
+        playback_btns.pack(side=tk.LEFT)
+        self._prev_btn = MaterialButton(playback_btns, text="⏮ Prev", variant="tonal", height=30, padx=12, radius=8, bg=M3["surface"], command=self._playback_prev)
+        self._prev_btn.pack(side=tk.LEFT, padx=(0, 6))
+        self._play_pause_btn = MaterialButton(playback_btns, text="▶ Play", variant="filled", height=30, padx=16, radius=8, bg=M3["surface"], command=self._toggle_playback)
+        self._play_pause_btn.pack(side=tk.LEFT, padx=(0, 6))
+        self._next_btn = MaterialButton(playback_btns, text="Next ⏭", variant="tonal", height=30, padx=12, radius=8, bg=M3["surface"], command=self._playback_next)
+        self._next_btn.pack(side=tk.LEFT)
+        self._playback_status_var = tk.StringVar(value="")
+        tk.Label(playback_bar, textvariable=self._playback_status_var, bg=M3["surface"], fg=M3["on_surface_muted"], font=FONTS["mono_sm"]).pack(side=tk.RIGHT)
 
         # --- RIGHT: STORYBOARD ---
         sb_panel = tk.Frame(top_hpane, bg=M3["surface_container"], highlightthickness=1, highlightbackground=M3["outline_variant"])
@@ -2869,9 +2895,104 @@ class OSVAgentEditApp:
             except Exception:
                 pass
 
+    def _on_space_toggle_playback(self, event: tk.Event) -> None:
+        widget = event.widget
+        if isinstance(widget, (tk.Entry, tk.Text, ttk.Entry, ttk.Combobox)):
+            return
+        if self._workspace_view.winfo_ismapped():
+            self._toggle_playback()
+
+    def _toggle_playback(self) -> None:
+        if self._analyzing_sources or self._llm_edl_running or self._storyline_running:
+            return
+        if self.player.is_playing:
+            self.player.stop()
+            return
+        if self.project.total_duration_sec <= 0 or not self.project.timeline_positions():
+            self._playback_status_var.set("No EDL segments")
+            return
+        if self._scrub_after_id:
+            self.root.after_cancel(self._scrub_after_id)
+            self._scrub_after_id = None
+        self._llm_preview_issue = ""
+        self.player.play(self.playhead_sec)
+
+    def _playback_prev(self) -> None:
+        if self._analyzing_sources or self._llm_edl_running or self.project.total_duration_sec <= 0:
+            return
+        target = prev_segment_start(self.project, self.playhead_sec)
+        if self.player.is_playing:
+            self.playhead_sec = target
+            self.player.play(target)
+        else:
+            self._set_playhead(target)
+
+    def _playback_next(self) -> None:
+        if self._analyzing_sources or self._llm_edl_running or self.project.total_duration_sec <= 0:
+            return
+        target = next_segment_start(self.project, self.playhead_sec)
+        if target is None:
+            return
+        if self.player.is_playing:
+            self.playhead_sec = target
+            self.player.play(target)
+        else:
+            self._set_playhead(target)
+
+    def _on_playback_frame_bg(self, frame: PlaybackFrame) -> None:
+        with self._playback_frame_lock:
+            self._latest_playback_frame = frame
+            if self._playback_paint_pending:
+                return
+            self._playback_paint_pending = True
+        self.root.after(0, self._paint_latest_playback_frame)
+
+    def _paint_latest_playback_frame(self) -> None:
+        with self._playback_frame_lock:
+            frame = self._latest_playback_frame
+            self._latest_playback_frame = None
+            self._playback_paint_pending = False
+        if frame is None or self._analyzing_sources:
+            return
+        self.playhead_sec = frame.timeline_sec
+        self._current_image = frame.image
+        self._redraw_preview_canvas()
+        self.timecode_var.set(f"{self._fmt_tc(self.playhead_sec)} / {self._fmt_tc(self.project.total_duration_sec)}")
+        if (frame.edl_idx, frame.sec_idx) != (self.selected_edl_idx, self.selected_sec_idx):
+            self._select_section(frame.edl_idx, frame.sec_idx, jump_playhead=False)
+        self._updating_controls = True
+        self.yaw_var.set(frame.yaw)
+        self.pitch_var.set(frame.pitch)
+        self.fov_var.set(frame.fov)
+        self._updating_controls = False
+        self._draw_timeline()
+        fps_txt = f"{frame.fps:.1f} fps" if frame.fps > 0 else "-- fps"
+        drop_txt = f" · drop {frame.dropped}" if frame.dropped > 0 else ""
+        self.render_status_var.set(f"PLAY · {frame.render_ms:.0f} ms{drop_txt}")
+        self._playback_status_var.set(f"{fps_txt} · {frame.render_ms:.0f} ms")
+
+    def _on_playback_state_bg(self, is_playing: bool, message: str) -> None:
+        self.root.after(0, lambda: self._apply_playback_state(is_playing, message))
+
+    def _apply_playback_state(self, is_playing: bool, message: str) -> None:
+        if hasattr(self, "_play_pause_btn"):
+            self._play_pause_btn.set_text("⏸ Pause" if is_playing else "▶ Play")
+        self._playback_status_var.set(message)
+        if not is_playing and message == "Paused":
+            self.render_status_var.set("Paused")
+
+    def _on_playback_error_bg(self, err: str) -> None:
+        self.root.after(0, lambda: self._apply_playback_error(err))
+
+    def _apply_playback_error(self, err: str) -> None:
+        self.render_status_var.set("Playback error")
+        self._playback_status_var.set(err[:60])
+
     def _set_playhead(self, sec: float) -> None:
         if self._analyzing_sources or self._llm_edl_running or self.project.total_duration_sec <= 0:
             return
+        if self.player.is_playing:
+            self.player.stop()
         self._llm_preview_issue = ""
         self.playhead_sec = max(0.0, min(sec, self.project.total_duration_sec))
         hit = self.project.segment_at(self.playhead_sec)
@@ -2959,6 +3080,7 @@ class OSVAgentEditApp:
 
     def _on_close(self) -> None:
         self._analysis_stop = True
+        self.player.shutdown()
         self._storyboard_contact_sheet.shutdown()
         self.renderer.shutdown()
         self.root.destroy()

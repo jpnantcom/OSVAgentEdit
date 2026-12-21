@@ -107,6 +107,7 @@ class OpenOSVRenderer:
         self._cache: OrderedDict[str, Image.Image] = OrderedDict()
 
         self._lock = threading.Lock()
+        self._render_lock = threading.Lock()
         self._event = threading.Event()
         self._pending: RenderRequest | None = None
         self._clip: OsvClip | None = None
@@ -118,9 +119,10 @@ class OpenOSVRenderer:
         self._worker.start()
 
     def set_dll_path(self, path: str) -> None:
-        with self._lock:
-            self._close_clip_locked()
-            self.dll_path = path
+        with self._render_lock:
+            with self._lock:
+                self._close_clip_locked()
+                self.dll_path = path
         cfg = load_config()
         cfg["osvpy_dll_path"] = path
         save_config(cfg)
@@ -142,11 +144,73 @@ class OpenOSVRenderer:
             self._event.set()
         return None
 
+    def cancel_pending(self) -> None:
+        with self._lock:
+            self._pending = None
+
+    def prewarm(self, req: RenderRequest) -> RenderResult:
+        """Open the native clip handle and render one warmup frame synchronously."""
+        return self.render_sync(req, use_cache=True)
+
+    def render_sync(self, req: RenderRequest, *, use_cache: bool = False) -> RenderResult:
+        """Render a single frame synchronously on the caller's thread sharing the active clip handle."""
+        t0 = time.perf_counter()
+        key = req.cache_key()
+        if use_cache:
+            with self._lock:
+                cached = self._cache.get(key)
+                if cached is not None:
+                    self._cache.move_to_end(key)
+                    elapsed = (time.perf_counter() - t0) * 1000.0
+                    return RenderResult(req.request_id, cached, elapsed, True, backend="cache")
+
+        if not self.dll_path or not Path(self.dll_path).is_file():
+            return RenderResult(
+                req.request_id,
+                None,
+                0.0,
+                False,
+                error="osvpy.dll not found. Click 'Set osvpy.dll…' in the toolbar.",
+            )
+
+        media_input = self._resolve_input(req)
+        if not Path(media_input).is_file():
+            return RenderResult(req.request_id, None, 0.0, False, error=f"Source not found:\n{media_input}")
+
+        w, h = _parse_size(req.size)
+        with self._render_lock:
+            try:
+                if Path(media_input).suffix.lower() == ".osv":
+                    clip = self._get_or_open_clip(media_input, req)
+                    img = clip.render_image(
+                        max(0, req.frame_index),
+                        w,
+                        h,
+                        yaw=req.yaw,
+                        pitch=req.pitch,
+                        roll=req.roll,
+                        fov=req.fov,
+                    )
+                    backend = clip.info.backend
+                else:
+                    video_clip = self._get_or_open_video_clip(media_input)
+                    img = video_clip.read_image(max(0, req.frame_index), w, h)
+                    backend = video_clip.info.hw_accel
+                elapsed = (time.perf_counter() - t0) * 1000.0
+                if use_cache:
+                    with self._lock:
+                        self._remember(key, img)
+                return RenderResult(req.request_id, img, elapsed, False, backend=backend)
+            except Exception as exc:
+                elapsed = (time.perf_counter() - t0) * 1000.0
+                return RenderResult(req.request_id, None, elapsed, False, error=str(exc))
+
     def shutdown(self) -> None:
         self._stop = True
         self._event.set()
-        with self._lock:
-            self._close_clip_locked()
+        with self._render_lock:
+            with self._lock:
+                self._close_clip_locked()
 
     def _close_clip_locked(self) -> None:
         if self._clip is not None:
@@ -215,56 +279,10 @@ class OpenOSVRenderer:
             if req is None or self._stop:
                 continue
 
-            if not self.dll_path or not Path(self.dll_path).is_file():
-                if self.on_result:
-                    self.on_result(
-                        RenderResult(
-                            req.request_id,
-                            None,
-                            0.0,
-                            False,
-                            error="osvpy.dll not found. Click 'Set osvpy.dll…' in the toolbar.",
-                        )
-                    )
+            res = self.render_sync(req, use_cache=True)
+            with self._lock:
+                superseded = self._pending is not None
+            if superseded and res.error is None:
                 continue
-
-            media_input = self._resolve_input(req)
-            if not Path(media_input).is_file():
-                if self.on_result:
-                    self.on_result(
-                        RenderResult(req.request_id, None, 0.0, False, error=f"Source not found:\n{media_input}")
-                    )
-                continue
-
-            key = req.cache_key()
-            w, h = _parse_size(req.size)
-            t0 = time.perf_counter()
-            try:
-                if Path(media_input).suffix.lower() == ".osv":
-                    clip = self._get_or_open_clip(media_input, req)
-                    img = clip.render_image(
-                        max(0, req.frame_index),
-                        w,
-                        h,
-                        yaw=req.yaw,
-                        pitch=req.pitch,
-                        roll=req.roll,
-                        fov=req.fov,
-                    )
-                    backend = clip.info.backend
-                else:
-                    video_clip = self._get_or_open_video_clip(media_input)
-                    img = video_clip.read_image(max(0, req.frame_index), w, h)
-                    backend = video_clip.info.hw_accel
-                elapsed = (time.perf_counter() - t0) * 1000.0
-                with self._lock:
-                    self._remember(key, img)
-                    superseded = self._pending is not None
-                if superseded:
-                    continue
-                if self.on_result:
-                    self.on_result(RenderResult(req.request_id, img, elapsed, False, backend=backend))
-            except Exception as exc:
-                elapsed = (time.perf_counter() - t0) * 1000.0
-                if self.on_result:
-                    self.on_result(RenderResult(req.request_id, None, elapsed, False, error=str(exc)))
+            if self.on_result:
+                self.on_result(res)
