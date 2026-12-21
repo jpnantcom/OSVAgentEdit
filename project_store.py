@@ -57,6 +57,10 @@ class ProjectDocument:
     edls: list[EDLDocument] = field(default_factory=list)
     sources: list[SourceMediaItem] = field(default_factory=list)
     storyline_plan: dict[str, Any] = field(default_factory=dict)
+    llm_provider: str = "gemini"
+    llm_gemini_key: str = ""
+    llm_ollama_model: str = ""
+    llm_ollama_url: str = ""
 
     @property
     def total_duration_sec(self) -> float:
@@ -223,6 +227,10 @@ def save_project(project: ProjectDocument, db_path: str | Path) -> Path:
                 ("schema_version", SCHEMA_VERSION),
                 ("working_folder", project.working_folder or ""),
                 ("storyline_plan_json", json.dumps(project.storyline_plan or {}, ensure_ascii=False)),
+                ("llm_provider", (project.llm_provider or "gemini").strip().lower()),
+                ("llm_gemini_key", (project.llm_gemini_key or "").strip()),
+                ("llm_ollama_model", (project.llm_ollama_model or "").strip()),
+                ("llm_ollama_url", (project.llm_ollama_url or "").strip()),
                 ("updated_at", datetime.now(timezone.utc).isoformat()),
             ]
             con.executemany("INSERT INTO project_meta (key, value) VALUES (?, ?)", meta_rows)
@@ -474,6 +482,10 @@ def load_project(db_path: str | Path) -> ProjectDocument:
         edls=edls,
         sources=sources,
         storyline_plan=storyline_plan,
+        llm_provider=(meta.get("llm_provider") or "gemini").strip().lower(),
+        llm_gemini_key=(meta.get("llm_gemini_key") or "").strip(),
+        llm_ollama_model=(meta.get("llm_ollama_model") or "").strip(),
+        llm_ollama_url=(meta.get("llm_ollama_url") or "").strip(),
     )
 
 
@@ -544,9 +556,39 @@ def read_project_summary(db_path: str | Path) -> dict[str, Any] | None:
                 "sources_count": int(n_src),
                 "ready_count": int(n_ready),
                 "edls_count": int(n_edl),
+                "llm_provider": (meta.get("llm_provider") or "gemini").strip().lower(),
+                "llm_gemini_key": (meta.get("llm_gemini_key") or "").strip(),
+                "llm_ollama_model": (meta.get("llm_ollama_model") or "").strip(),
+                "llm_ollama_url": (meta.get("llm_ollama_url") or "").strip(),
                 "updated_at": meta.get("updated_at") or "",
             }
         finally:
             con.close()
     except Exception:
         return None
+
+
+def update_project_llm_settings(
+    db_path: str | Path,
+    *,
+    provider: str,
+    gemini_key: str = "",
+    ollama_model: str = "",
+    ollama_url: str = "",
+) -> None:
+    """Update only the LLM settings rows inside project_meta for an existing DuckDB project."""
+    target = Path(db_path).resolve()
+    now = datetime.now(timezone.utc).isoformat()
+    con = duckdb.connect(str(target))
+    try:
+        _ensure_schema(con)
+        rows = [
+            ("llm_provider", (provider or "gemini").strip().lower()),
+            ("llm_gemini_key", (gemini_key or "").strip()),
+            ("llm_ollama_model", (ollama_model or "").strip()),
+            ("llm_ollama_url", (ollama_url or "").strip()),
+            ("updated_at", now),
+        ]
+        con.executemany("INSERT OR REPLACE INTO project_meta (key, value) VALUES (?, ?)", rows)
+    finally:
+        con.close()

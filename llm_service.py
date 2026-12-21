@@ -206,6 +206,35 @@ class OllamaLLMService:
         return _parse_json_object(text, f"Ollama ({self.model})")
 
 
+def list_ollama_models(
+    base_url: str | None = None,
+    *,
+    timeout_sec: int = 8,
+) -> list[str]:
+    """Query local Ollama /api/tags and return sorted installed model names."""
+    target = str(base_url or DEFAULT_OLLAMA_BASE_URL).strip().rstrip("/")
+    url = f"{target}/api/tags"
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", "replace")
+        raise RuntimeError(f"Ollama API HTTP {exc.code}: {err_body[:400]}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(
+            f"Cannot reach Ollama at {target}: {exc.reason}. "
+            "Verify Ollama is running."
+        ) from exc
+    models = body.get("models") or []
+    names = [
+        str(m.get("name") or m.get("model") or "").strip()
+        for m in models
+        if isinstance(m, dict)
+    ]
+    return sorted({n for n in names if n})
+
+
 def default_model_for_provider(provider: str | None = None) -> str:
     prov = (provider or DEFAULT_LLM_PROVIDER or "gemini").strip().lower()
     if prov == "ollama":

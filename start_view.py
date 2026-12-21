@@ -1,11 +1,18 @@
 from __future__ import annotations
 
 from pathlib import Path
+import threading
 import tkinter as tk
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, ttk
 from typing import Callable
 
-from project_store import ProjectDocument, read_project_summary, save_project
+from llm_service import DEFAULT_OLLAMA_BASE_URL, list_ollama_models
+from project_store import (
+    ProjectDocument,
+    read_project_summary,
+    save_project,
+    update_project_llm_settings,
+)
 from ui_theme import FONTS, M3, MaterialButton
 
 
@@ -30,6 +37,8 @@ class StartView(tk.Frame):
         self._get_dll_path = get_dll_path
         self._on_pick_dll = on_pick_dll
         self._last_project_path = ""
+        self._ollama_loading = False
+        self._show_key = False
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -51,7 +60,7 @@ class StartView(tk.Frame):
             fg=M3["on_surface_muted"],
             font=FONTS["body"],
             anchor=tk.W,
-        ).pack(anchor=tk.W, pady=(4, 24))
+        ).pack(anchor=tk.W, pady=(2, 16))
 
         # Card A: Continue Last Project
         last_card = tk.Frame(
@@ -59,10 +68,10 @@ class StartView(tk.Frame):
             bg=M3["surface_container"],
             highlightthickness=1,
             highlightbackground=M3["outline_variant"],
-            padx=24,
-            pady=20,
+            padx=22,
+            pady=14,
         )
-        last_card.pack(fill=tk.X, pady=(0, 16))
+        last_card.pack(fill=tk.X, pady=(0, 12))
 
         top_row = tk.Frame(last_card, bg=M3["surface_container"])
         top_row.pack(fill=tk.X)
@@ -90,7 +99,7 @@ class StartView(tk.Frame):
             font=FONTS["headline"],
             anchor=tk.W,
         )
-        self._last_name_lbl.pack(anchor=tk.W, pady=(8, 2))
+        self._last_name_lbl.pack(anchor=tk.W, pady=(6, 2))
 
         self._last_path_lbl = tk.Label(
             last_card,
@@ -102,7 +111,7 @@ class StartView(tk.Frame):
             wraplength=610,
             justify=tk.LEFT,
         )
-        self._last_path_lbl.pack(anchor=tk.W, pady=(0, 14))
+        self._last_path_lbl.pack(anchor=tk.W, pady=(0, 10))
 
         last_btns = tk.Frame(last_card, bg=M3["surface_container"])
         last_btns.pack(fill=tk.X)
@@ -110,7 +119,7 @@ class StartView(tk.Frame):
             last_btns,
             text="Open Last Project",
             variant="filled",
-            height=38,
+            height=36,
             padx=22,
             bg=M3["surface_container"],
             command=self._open_last_clicked,
@@ -120,7 +129,7 @@ class StartView(tk.Frame):
             last_btns,
             text="Browse Existing Project…",
             variant="outlined",
-            height=38,
+            height=36,
             padx=20,
             bg=M3["surface_container"],
             command=self._browse_existing_clicked,
@@ -132,8 +141,8 @@ class StartView(tk.Frame):
             bg=M3["surface_container"],
             highlightthickness=1,
             highlightbackground=M3["outline_variant"],
-            padx=24,
-            pady=20,
+            padx=22,
+            pady=14,
         )
         create_card.pack(fill=tk.X)
 
@@ -143,7 +152,7 @@ class StartView(tk.Frame):
             bg=M3["surface_container"],
             fg=M3["primary"],
             font=FONTS["label"],
-        ).pack(anchor=tk.W, pady=(0, 12))
+        ).pack(anchor=tk.W, pady=(0, 8))
 
         tk.Label(
             create_card,
@@ -151,7 +160,7 @@ class StartView(tk.Frame):
             bg=M3["surface_container"],
             fg=M3["on_surface_muted"],
             font=FONTS["caption"],
-        ).pack(anchor=tk.W, pady=(0, 4))
+        ).pack(anchor=tk.W, pady=(0, 3))
 
         state = self._get_state()
         default_dir = state.get("last_save_dir") or str(Path("D:\\") if Path("D:\\").exists() else Path.home())
@@ -166,9 +175,9 @@ class StartView(tk.Frame):
             highlightthickness=1,
             highlightbackground=M3["outline_variant"],
             padx=12,
-            pady=8,
+            pady=6,
         )
-        name_wrap.pack(fill=tk.X, pady=(0, 12))
+        name_wrap.pack(fill=tk.X, pady=(0, 8))
         tk.Entry(
             name_wrap,
             textvariable=self._new_name_var,
@@ -186,10 +195,10 @@ class StartView(tk.Frame):
             bg=M3["surface_container"],
             fg=M3["on_surface_muted"],
             font=FONTS["caption"],
-        ).pack(anchor=tk.W, pady=(0, 4))
+        ).pack(anchor=tk.W, pady=(0, 3))
 
         dir_row = tk.Frame(create_card, bg=M3["surface_container"])
-        dir_row.pack(fill=tk.X, pady=(0, 6))
+        dir_row.pack(fill=tk.X, pady=(0, 4))
 
         dir_wrap = tk.Frame(
             dir_row,
@@ -197,7 +206,7 @@ class StartView(tk.Frame):
             highlightthickness=1,
             highlightbackground=M3["outline_variant"],
             padx=12,
-            pady=8,
+            pady=6,
         )
         dir_wrap.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 10))
         tk.Entry(
@@ -215,7 +224,7 @@ class StartView(tk.Frame):
             dir_row,
             text="Browse…",
             variant="tonal",
-            height=36,
+            height=34,
             padx=16,
             bg=M3["surface_container"],
             command=self._browse_dir_clicked,
@@ -228,7 +237,7 @@ class StartView(tk.Frame):
             fg=M3["on_surface_dim"],
             font=FONTS["mono_sm"],
             anchor=tk.W,
-        ).pack(anchor=tk.W, pady=(0, 14))
+        ).pack(anchor=tk.W, pady=(0, 10))
 
         self._new_name_var.trace_add("write", lambda *_: self._update_preview())
         self._new_dir_var.trace_add("write", lambda *_: self._update_preview())
@@ -240,7 +249,7 @@ class StartView(tk.Frame):
             act_row,
             text="Create New Project",
             variant="filled",
-            height=38,
+            height=36,
             padx=24,
             bg=M3["surface_container"],
             command=self._create_clicked,
@@ -262,9 +271,9 @@ class StartView(tk.Frame):
             highlightthickness=1,
             highlightbackground=M3["outline_variant"],
             padx=20,
-            pady=12,
+            pady=10,
         )
-        eng_card.pack(fill=tk.X, pady=(16, 0))
+        eng_card.pack(fill=tk.X, pady=(12, 0))
         eng_left = tk.Frame(eng_card, bg=M3["surface_container"])
         eng_left.pack(side=tk.LEFT, fill=tk.X, expand=True)
         tk.Label(
@@ -288,13 +297,298 @@ class StartView(tk.Frame):
             eng_card,
             text="Set osvpy.dll…",
             variant="outlined",
-            height=30,
+            height=28,
             padx=14,
             bg=M3["surface_container"],
             command=self._pick_dll_clicked,
         )
         self._dll_pick_btn.pack(side=tk.RIGHT)
         self.refresh_dll_status()
+
+        # Card D: LLM Provider (Gemini or Local Ollama — saved with project)
+        llm_card = tk.Frame(
+            center,
+            bg=M3["surface_container"],
+            highlightthickness=1,
+            highlightbackground=M3["outline_variant"],
+            padx=20,
+            pady=12,
+        )
+        llm_card.pack(fill=tk.X, pady=(12, 0))
+
+        llm_hdr = tk.Frame(llm_card, bg=M3["surface_container"])
+        llm_hdr.pack(fill=tk.X, pady=(0, 8))
+        tk.Label(
+            llm_hdr,
+            text="AI / LLM SERVICE (SAVED WITH PROJECT)",
+            bg=M3["surface_container"],
+            fg=M3["primary"],
+            font=("Segoe UI", 7, "bold"),
+            anchor=tk.W,
+        ).pack(side=tk.LEFT)
+
+        self._llm_provider_var = tk.StringVar(value="gemini")
+        self._gemini_key_var = tk.StringVar(value="")
+        self._ollama_url_var = tk.StringVar(value=DEFAULT_OLLAMA_BASE_URL)
+        self._ollama_model_var = tk.StringVar(value="")
+
+        mode_row = tk.Frame(llm_hdr, bg=M3["surface_container"])
+        mode_row.pack(side=tk.RIGHT)
+        self._mode_ollama_btn = MaterialButton(
+            mode_row,
+            text="Ollama (Local)",
+            variant="outlined",
+            height=26,
+            padx=12,
+            bg=M3["surface_container"],
+            command=lambda: self._set_llm_provider("ollama", fetch_models=True),
+        )
+        self._mode_ollama_btn.pack(side=tk.LEFT, padx=(0, 6))
+        self._mode_gemini_btn = MaterialButton(
+            mode_row,
+            text="Gemini",
+            variant="filled",
+            height=26,
+            padx=12,
+            bg=M3["surface_container"],
+            command=lambda: self._set_llm_provider("gemini", fetch_models=False),
+        )
+        self._mode_gemini_btn.pack(side=tk.LEFT)
+
+        # Gemini config panel
+        self._gemini_frame = tk.Frame(llm_card, bg=M3["surface_container"])
+        tk.Label(
+            self._gemini_frame,
+            text="Gemini API Key",
+            bg=M3["surface_container"],
+            fg=M3["on_surface_muted"],
+            font=FONTS["caption"],
+        ).pack(anchor=tk.W, pady=(0, 3))
+        key_row = tk.Frame(self._gemini_frame, bg=M3["surface_container"])
+        key_row.pack(fill=tk.X)
+        key_wrap = tk.Frame(
+            key_row,
+            bg=M3["surface_high"],
+            highlightthickness=1,
+            highlightbackground=M3["outline_variant"],
+            padx=10,
+            pady=5,
+        )
+        key_wrap.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
+        self._gemini_key_entry = tk.Entry(
+            key_wrap,
+            textvariable=self._gemini_key_var,
+            show="*",
+            bg=M3["surface_high"],
+            fg=M3["on_surface"],
+            insertbackground=M3["primary"],
+            relief=tk.FLAT,
+            bd=0,
+            font=FONTS["mono_sm"],
+        )
+        self._gemini_key_entry.pack(fill=tk.X)
+        self._toggle_key_btn = MaterialButton(
+            key_row,
+            text="Show",
+            variant="tonal",
+            height=30,
+            padx=12,
+            bg=M3["surface_container"],
+            command=self._toggle_gemini_key_visibility,
+        )
+        self._toggle_key_btn.pack(side=tk.RIGHT)
+
+        # Ollama config panel
+        self._ollama_frame = tk.Frame(llm_card, bg=M3["surface_container"])
+        ollama_top = tk.Frame(self._ollama_frame, bg=M3["surface_container"])
+        ollama_top.pack(fill=tk.X)
+
+        url_col = tk.Frame(ollama_top, bg=M3["surface_container"])
+        url_col.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 10))
+        tk.Label(
+            url_col,
+            text="Ollama URL",
+            bg=M3["surface_container"],
+            fg=M3["on_surface_muted"],
+            font=FONTS["caption"],
+        ).pack(anchor=tk.W, pady=(0, 3))
+        url_wrap = tk.Frame(
+            url_col,
+            bg=M3["surface_high"],
+            highlightthickness=1,
+            highlightbackground=M3["outline_variant"],
+            padx=10,
+            pady=5,
+        )
+        url_wrap.pack(fill=tk.X)
+        tk.Entry(
+            url_wrap,
+            textvariable=self._ollama_url_var,
+            bg=M3["surface_high"],
+            fg=M3["on_surface"],
+            insertbackground=M3["primary"],
+            relief=tk.FLAT,
+            bd=0,
+            font=FONTS["mono_sm"],
+        ).pack(fill=tk.X)
+
+        model_col = tk.Frame(ollama_top, bg=M3["surface_container"])
+        model_col.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
+        tk.Label(
+            model_col,
+            text="Model",
+            bg=M3["surface_container"],
+            fg=M3["on_surface_muted"],
+            font=FONTS["caption"],
+        ).pack(anchor=tk.W, pady=(0, 3))
+        self._ollama_model_cb = ttk.Combobox(
+            model_col,
+            textvariable=self._ollama_model_var,
+            values=(),
+            state="readonly",
+            style="M3.TCombobox",
+        )
+        self._ollama_model_cb.pack(fill=tk.X)
+
+        pull_col = tk.Frame(ollama_top, bg=M3["surface_container"])
+        pull_col.pack(side=tk.RIGHT, anchor=tk.S)
+        self._ollama_pull_btn = MaterialButton(
+            pull_col,
+            text="Pull Models",
+            variant="tonal",
+            height=30,
+            padx=12,
+            bg=M3["surface_container"],
+            command=self._refresh_ollama_models_async,
+        )
+        self._ollama_pull_btn.pack()
+
+        self._llm_status_lbl = tk.Label(
+            llm_card,
+            text="",
+            bg=M3["surface_container"],
+            fg=M3["on_surface_dim"],
+            font=FONTS["caption"],
+            anchor=tk.W,
+            wraplength=630,
+            justify=tk.LEFT,
+        )
+        self._llm_status_lbl.pack(anchor=tk.W, pady=(6, 0))
+
+        self._set_llm_provider("gemini", fetch_models=False)
+
+    def _toggle_gemini_key_visibility(self) -> None:
+        self._show_key = not self._show_key
+        self._gemini_key_entry.configure(show="" if self._show_key else "*")
+        self._toggle_key_btn.set_text("Hide" if self._show_key else "Show")
+
+    def _set_llm_provider(self, provider: str, *, fetch_models: bool = False) -> None:
+        prov = "ollama" if (provider or "").strip().lower() == "ollama" else "gemini"
+        self._llm_provider_var.set(prov)
+        if prov == "ollama":
+            self._mode_ollama_btn.set_variant("filled")
+            self._mode_gemini_btn.set_variant("outlined")
+            self._gemini_frame.pack_forget()
+            self._ollama_frame.pack(fill=tk.X, before=self._llm_status_lbl)
+            if fetch_models and not self._ollama_loading:
+                self._refresh_ollama_models_async()
+        else:
+            self._mode_gemini_btn.set_variant("filled")
+            self._mode_ollama_btn.set_variant("outlined")
+            self._ollama_frame.pack_forget()
+            self._gemini_frame.pack(fill=tk.X, before=self._llm_status_lbl)
+            self._llm_status_lbl.configure(
+                text="Gemini key is saved inside the project (.duckdb).",
+                fg=M3["on_surface_dim"],
+            )
+
+    def _refresh_ollama_models_async(self) -> None:
+        if self._ollama_loading:
+            return
+        url = self._ollama_url_var.get().strip() or DEFAULT_OLLAMA_BASE_URL
+        self._ollama_loading = True
+        self._ollama_pull_btn.set_text("Loading…")
+        self._ollama_pull_btn.set_enabled(False)
+        self._llm_status_lbl.configure(text=f"Fetching models from {url}…", fg=M3["primary"])
+
+        def worker() -> None:
+            models: list[str] = []
+            error: str | None = None
+            try:
+                models = list_ollama_models(url)
+            except Exception as exc:
+                error = str(exc)
+            self.after(0, lambda m=models, err=error: self._on_ollama_models_loaded(m, err))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_ollama_models_loaded(self, models: list[str], error: str | None) -> None:
+        self._ollama_loading = False
+        self._ollama_pull_btn.set_text("Pull Models")
+        self._ollama_pull_btn.set_enabled(True)
+        if error:
+            self._ollama_model_cb.configure(values=())
+            self._llm_status_lbl.configure(text=error, fg=M3["error"])
+            return
+        self._ollama_model_cb.configure(values=tuple(models))
+        if not models:
+            self._ollama_model_var.set("")
+            self._llm_status_lbl.configure(
+                text="Connected to Ollama, but no models are installed yet.",
+                fg=M3["warning"],
+            )
+            return
+        cur = self._ollama_model_var.get().strip()
+        if cur not in models:
+            self._ollama_model_var.set(models[0])
+        self._llm_status_lbl.configure(
+            text=f"Found {len(models)} Ollama model(s). Selected model is saved with the project.",
+            fg=M3["success"],
+        )
+
+    def _validate_and_collect_llm_settings(self) -> dict[str, str] | None:
+        prov = self._llm_provider_var.get().strip().lower()
+        if prov == "gemini":
+            key = self._gemini_key_var.get().strip()
+            if not key:
+                msg = "Enter a Gemini API Key to continue in Gemini mode."
+                self._llm_status_lbl.configure(text=msg, fg=M3["error"])
+                self._error_lbl.configure(text=msg)
+                return None
+            self._error_lbl.configure(text="")
+            return {
+                "provider": "gemini",
+                "gemini_key": key,
+                "ollama_model": self._ollama_model_var.get().strip(),
+                "ollama_url": self._ollama_url_var.get().strip() or DEFAULT_OLLAMA_BASE_URL,
+            }
+
+        model = self._ollama_model_var.get().strip()
+        url = self._ollama_url_var.get().strip() or DEFAULT_OLLAMA_BASE_URL
+        if not model:
+            msg = "Pull and select an Ollama model to continue in Ollama mode."
+            self._llm_status_lbl.configure(text=msg, fg=M3["error"])
+            self._error_lbl.configure(text=msg)
+            return None
+        self._error_lbl.configure(text="")
+        return {
+            "provider": "ollama",
+            "gemini_key": self._gemini_key_var.get().strip(),
+            "ollama_model": model,
+            "ollama_url": url,
+        }
+
+    def _persist_llm_settings_to_file(self, db_path: str, cfg: dict[str, str]) -> None:
+        try:
+            update_project_llm_settings(
+                db_path,
+                provider=cfg["provider"],
+                gemini_key=cfg["gemini_key"],
+                ollama_model=cfg["ollama_model"],
+                ollama_url=cfg["ollama_url"],
+            )
+        except Exception as exc:
+            self._llm_status_lbl.configure(text=f"Could not save LLM settings: {exc}", fg=M3["error"])
 
     def _pick_dll_clicked(self) -> None:
         if self._on_pick_dll:
@@ -327,6 +621,15 @@ class StartView(tk.Frame):
                 text=f"{summary['ready_count']}/{summary['sources_count']} analyzed  ·  {summary['edls_count']} EDL(s)"
             )
             self._open_last_btn.set_enabled(True)
+            # Load saved LLM settings from the last project
+            self._gemini_key_var.set(summary.get("llm_gemini_key") or "")
+            self._ollama_url_var.set(summary.get("llm_ollama_url") or DEFAULT_OLLAMA_BASE_URL)
+            saved_model = summary.get("llm_ollama_model") or ""
+            if saved_model:
+                self._ollama_model_var.set(saved_model)
+                self._ollama_model_cb.configure(values=(saved_model,))
+            saved_prov = summary.get("llm_provider") or "gemini"
+            self._set_llm_provider(saved_prov, fetch_models=(saved_prov == "ollama"))
         else:
             self._last_project_path = ""
             self._last_name_lbl.configure(text="No recent project found")
@@ -335,16 +638,26 @@ class StartView(tk.Frame):
             self._open_last_btn.set_enabled(False)
 
     def _open_last_clicked(self) -> None:
-        if self._last_project_path and Path(self._last_project_path).is_file():
-            self._on_open_project(self._last_project_path)
+        if not (self._last_project_path and Path(self._last_project_path).is_file()):
+            return
+        cfg = self._validate_and_collect_llm_settings()
+        if cfg is None:
+            return
+        self._persist_llm_settings_to_file(self._last_project_path, cfg)
+        self._on_open_project(self._last_project_path)
 
     def _browse_existing_clicked(self) -> None:
         chosen = filedialog.askopenfilename(
             title="Open DuckDB Project",
             filetypes=[("DuckDB project", "*.duckdb"), ("All files", "*.*")],
         )
-        if chosen:
-            self._on_open_project(chosen)
+        if not chosen:
+            return
+        cfg = self._validate_and_collect_llm_settings()
+        if cfg is None:
+            return
+        self._persist_llm_settings_to_file(chosen, cfg)
+        self._on_open_project(chosen)
 
     def _browse_dir_clicked(self) -> None:
         initial = self._new_dir_var.get().strip() or "D:\\"
@@ -381,15 +694,26 @@ class StartView(tk.Frame):
         if not safe_name:
             self._error_lbl.configure(text="Project name contains only invalid characters.")
             return
+        cfg = self._validate_and_collect_llm_settings()
+        if cfg is None:
+            return
         target = Path(folder) / f"{safe_name}.duckdb"
         if target.exists():
             if not messagebox.askyesno("Project Exists", f"{target}\nalready exists. Open it instead?"):
                 return
+            self._persist_llm_settings_to_file(str(target), cfg)
             self._on_open_project(str(target))
             return
 
         self._error_lbl.configure(text="")
-        proj = ProjectDocument(name=safe_name, path=target)
+        proj = ProjectDocument(
+            name=safe_name,
+            path=target,
+            llm_provider=cfg["provider"],
+            llm_gemini_key=cfg["gemini_key"],
+            llm_ollama_model=cfg["ollama_model"],
+            llm_ollama_url=cfg["ollama_url"],
+        )
         try:
             save_project(proj, target)
         except Exception as exc:

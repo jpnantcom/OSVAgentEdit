@@ -123,6 +123,52 @@ class LLMServiceTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Cannot reach Ollama"):
                 svc.generate_json("hi", [], {"type": "OBJECT"})
 
+    def test_list_ollama_models_returns_sorted_unique_names(self) -> None:
+        def fake_urlopen(req, timeout=0):
+            self.assertEqual(req.full_url, "http://localhost:11434/api/tags")
+            return _FakeHTTPResponse(
+                {
+                    "models": [
+                        {"name": "qwen3-vl:8b"},
+                        {"name": "gemma3:12b"},
+                        {"model": "qwen3-vl:8b"},
+                    ]
+                }
+            )
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            names = llm_service.list_ollama_models("http://localhost:11434/")
+        self.assertEqual(names, ["gemma3:12b", "qwen3-vl:8b"])
+
+    def test_project_llm_settings_round_trip(self) -> None:
+        from project_store import ProjectDocument, load_project, read_project_summary, save_project, update_project_llm_settings
+
+        with TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "llm_cfg.duckdb"
+            proj = ProjectDocument(
+                name="LLMCfg",
+                llm_provider="gemini",
+                llm_gemini_key="test-key-123",
+                llm_ollama_model="",
+                llm_ollama_url="http://localhost:11434",
+            )
+            save_project(proj, db_path)
+            loaded = load_project(db_path)
+            self.assertEqual(loaded.llm_provider, "gemini")
+            self.assertEqual(loaded.llm_gemini_key, "test-key-123")
+
+            update_project_llm_settings(
+                db_path,
+                provider="ollama",
+                gemini_key="test-key-123",
+                ollama_model="qwen3-vl:8b",
+                ollama_url="http://localhost:11434",
+            )
+            summary = read_project_summary(db_path)
+            self.assertIsNotNone(summary)
+            self.assertEqual(summary["llm_provider"], "ollama")
+            self.assertEqual(summary["llm_ollama_model"], "qwen3-vl:8b")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1329,6 +1329,19 @@ class OSVAgentEditApp:
             self._llm_progress_label.configure(fg=M3["error"])
         self._global_status_var.set(message)
 
+    def _project_llm_kwargs(self, project: ProjectDocument) -> dict[str, Any]:
+        provider = (getattr(project, "llm_provider", "") or "gemini").strip().lower()
+        if provider == "ollama":
+            return {
+                "provider": "ollama",
+                "model": (getattr(project, "llm_ollama_model", "") or None),
+                "ollama_base_url": (getattr(project, "llm_ollama_url", "") or None),
+            }
+        return {
+            "provider": "gemini",
+            "api_key": (getattr(project, "llm_gemini_key", "") or None),
+        }
+
     def _generate_contact_sheet_edl(
         self,
         project: ProjectDocument,
@@ -1346,6 +1359,7 @@ class OSVAgentEditApp:
                     contact_card,
                     work_dir,
                     refine_iters=1,
+                    **self._project_llm_kwargs(project),
                     on_progress=self._queue_llm_progress,
                     on_pass1_complete=lambda draft: self._queue_llm_draft_update(project, draft, pass1_complete=True),
                     on_edl_update=lambda draft: self._queue_llm_draft_update(project, draft),
@@ -1560,6 +1574,7 @@ class OSVAgentEditApp:
                     sources,
                     work_dir,
                     user_goal=user_goal,
+                    **self._project_llm_kwargs(project),
                     on_progress=self._queue_storyline_progress,
                 )
         except Exception as exc:
@@ -1717,6 +1732,7 @@ class OSVAgentEditApp:
                         dict(src.contact_card),
                         work_dir,
                         refine_iters=1,
+                        **self._project_llm_kwargs(project),
                         on_progress=lambda m, i=idx, t=total: self.root.after(
                             0, lambda msg=m, ii=i, tt=t: self._set_storyline_progress(f"Batch ({ii}/{tt}): {msg}")
                         ),
