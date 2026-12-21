@@ -1686,6 +1686,9 @@ class OSVAgentEditApp:
         return "break"
 
     def _on_storyline_groups_canvas_configure(self, event: tk.Event) -> None:
+        if getattr(self, "_storyline_group_rendering", False):
+            self._schedule_storyline_group_render()
+            return
         if abs(event.width - self._storyline_group_canvas_width) < 8:
             self._render_visible_storyline_groups()
             return
@@ -1750,18 +1753,24 @@ class OSVAgentEditApp:
                     )
                     self._storyline_group_widgets[index] = (frame, window_id)
                     frame.update_idletasks()
+                    if not frame.winfo_exists() or index not in self._storyline_group_widgets:
+                        self._schedule_storyline_group_render()
+                        break
                     actual_height = float(frame.winfo_reqheight())
-                    if abs(actual_height - self._storyline_group_heights[index]) > 2:
+                    if index < len(self._storyline_group_heights) and abs(actual_height - self._storyline_group_heights[index]) > 2:
                         self._storyline_group_heights[index] = actual_height
                         height_changed = True
         finally:
             self._storyline_group_rendering = False
 
+        if not self._groups_canvas.winfo_exists():
+            return
         if height_changed:
             self._rebuild_storyline_group_layout()
-        for index, (_frame, window_id) in self._storyline_group_widgets.items():
-            self._groups_canvas.coords(window_id, 8, self._storyline_group_layout[index][0])
-            self._groups_canvas.itemconfigure(window_id, width=width)
+        for index, (_frame, window_id) in list(self._storyline_group_widgets.items()):
+            if index < len(self._storyline_group_layout):
+                self._groups_canvas.coords(window_id, 8, self._storyline_group_layout[index][0])
+                self._groups_canvas.itemconfigure(window_id, width=width)
         if height_changed:
             self._schedule_storyline_group_render()
 

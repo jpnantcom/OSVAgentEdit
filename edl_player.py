@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -13,8 +14,11 @@ from typing import Callable
 from PIL import Image
 
 from contact_card import find_ffmpeg
+from edl_model import EDLSegment
 from osv_renderer import OpenOSVRenderer, RenderRequest
 from project_store import ProjectDocument
+
+logger = logging.getLogger(__name__)
 
 
 AUDIO_CACHE_DIRNAME = ".audioacache"
@@ -220,8 +224,16 @@ class PlaybackFrame:
     fov: float
 
 
+def _is_segment_excluded(seg: EDLSegment) -> bool:
+    return isinstance(seg.raw, dict) and seg.raw.get("included") is False
+
+
+def _is_segment_playable(seg: EDLSegment) -> bool:
+    return not _is_segment_excluded(seg) and seg.duration_sec > 0.001
+
+
 def prev_segment_start(project: ProjectDocument, current_sec: float) -> float:
-    """Return the start timeline second of the previous EDL segment (or 0.0)."""
+    """Return the start timeline second of the previous included EDL segment (or 0.0)."""
     positions = project.timeline_positions()
     if not positions:
         return 0.0
@@ -231,21 +243,26 @@ def prev_segment_start(project: ProjectDocument, current_sec: float) -> float:
         if t <= end or idx == len(positions) - 1:
             cur_idx = idx
             break
-    if cur_idx > 0:
-        return positions[cur_idx - 1][0]
+    for idx in range(cur_idx - 1, -1, -1):
+        if _is_segment_playable(positions[idx][5]):
+            return positions[idx][0]
+    for start, _end, _edl_idx, _sec_idx, _doc, seg in positions:
+        if _is_segment_playable(seg):
+            return start
     return 0.0
 
 
 def next_segment_start(project: ProjectDocument, current_sec: float) -> float | None:
-    """Return the start timeline second of the next EDL segment, or None if at the last segment."""
+    """Return the start timeline second of the next included EDL segment, or None if none remain."""
     positions = project.timeline_positions()
     if not positions:
         return None
     t = max(0.0, current_sec)
     for idx, (start, end, _edl_idx, _sec_idx, _doc, _seg) in enumerate(positions):
         if t <= end or idx == len(positions) - 1:
-            if idx + 1 < len(positions):
-                return positions[idx + 1][0]
+            for next_idx in range(idx + 1, len(positions)):
+                if _is_segment_playable(positions[next_idx][5]):
+                    return positions[next_idx][0]
             return None
     return None
 
@@ -286,8 +303,13 @@ class EDLPlayer:
 
     def play(self, start_timeline_sec: float = 0.0) -> None:
         project = self._get_project()
-        if project.total_duration_sec <= 0 or not project.timeline_positions():
+        positions = project.timeline_positions()
+        if project.total_duration_sec <= 0 or not positions:
             self._on_state(False, "No EDL segments to play")
+            return
+        if not any(_is_segment_playable(seg) for *_rest, seg in positions):
+            logger.debug("Playback aborted: all %d EDL segments are excluded", len(positions))
+            self._on_state(False, "All EDL segments are excluded")
             return
 
         self.stop(notify=False)
@@ -362,7 +384,7 @@ class EDLPlayer:
         cache_dir = audio_cache_dir(project.path, project.working_folder)
         size, use_proxy = self._get_render_options()
 
-        # Locate starting segment
+        # Locate starting segment, skipping excluded or zero-length segments
         start_gidx = 0
         for idx, (s_start, s_end, _edl_idx, _sec_idx, _doc, _seg) in enumerate(positions):
             if start_sec <= s_end or idx == len(positions) - 1:
@@ -371,6 +393,34 @@ class EDLPlayer:
         if start_sec >= project.total_duration_sec - 0.02:
             start_gidx = 0
             start_sec = 0.0
+
+        playable_indices = [idx for idx, (*_rest, seg) in enumerate(positions) if _is_segment_playable(seg)]
+        if not playable_indices:
+            logger.debug("Playback finished immediately: no playable EDL segments")
+            self._finish(gen, "All EDL segments are excluded")
+            return
+
+        if not _is_segment_playable(positions[start_gidx][5]):
+            next_playable = next((idx for idx in playable_indices if idx > start_gidx), None)
+            if next_playable is None:
+                next_playable = playable_indices[0]
+                logger.debug(
+                    "Start at %.3fs is in trailing excluded segment idx=%d; wrapping to idx=%d (%.3fs)",
+                    start_sec,
+                    start_gidx,
+                    next_playable,
+                    positions[next_playable][0],
+                )
+            else:
+                logger.debug(
+                    "Skipping excluded starting segment idx=%d at %.3fs -> idx=%d (%.3fs)",
+                    start_gidx,
+                    start_sec,
+                    next_playable,
+                    positions[next_playable][0],
+                )
+            start_gidx = next_playable
+            start_sec = positions[start_gidx][0]
 
         # Pre-warm starting segment: extract AAC audio + open/warm OSV handle
         first_start, first_end, first_edl_idx, first_sec_idx, _first_doc, first_seg = positions[start_gidx]
@@ -405,8 +455,12 @@ class EDLPlayer:
             self._finish(gen, f"Error: {warm_res.error}")
             return
 
-        # Pre-extract audio for upcoming segments in the background so transitions stay smooth
-        upcoming_sources = [seg.source_path for *_rest, seg in positions[start_gidx + 1 :]]
+        # Pre-extract audio for upcoming playable segments in the background so transitions stay smooth
+        upcoming_sources = [
+            seg.source_path
+            for *_rest, seg in positions[start_gidx + 1 :]
+            if _is_segment_playable(seg)
+        ]
         if upcoming_sources:
             threading.Thread(
                 target=self._pre_extract_remaining_audio,
@@ -446,6 +500,17 @@ class EDLPlayer:
             if self._is_cancelled(gen, stop_event):
                 break
             seg_start, seg_end, edl_idx, sec_idx, _doc, seg = positions[gidx]
+            if _is_segment_excluded(seg):
+                logger.debug(
+                    "Skipping excluded EDL segment gidx=%d edl=%d sec=%d id=%s (%.3f-%.3fs)",
+                    gidx,
+                    edl_idx,
+                    sec_idx,
+                    seg.id,
+                    seg_start,
+                    seg_end,
+                )
+                continue
             seg_dur = seg.duration_sec
             if seg_dur <= 0.001:
                 continue
