@@ -885,6 +885,12 @@ class OSVAgentEditApp:
     def _on_source_card_clicked(self, idx: int) -> None:
         if self._analyzing_sources or not (0 <= idx < len(self.project.sources)):
             return
+        if self.selected_src_idx == idx and self._active_storyboard_source_idx == idx:
+            self.selected_src_idx = -1
+            for i, card in self._source_cards.items():
+                card.update_state(self.project.sources[i], selected=False)
+            self._show_storyline_groups_panel()
+            return
         self.selected_src_idx = idx
         for i, card in self._source_cards.items():
             card.update_state(self.project.sources[i], selected=(i == idx))

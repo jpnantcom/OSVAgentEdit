@@ -20,7 +20,7 @@ Top region is a horizontally divided pane with three zones; the bottom region is
 - Recursive source-folder selector and Re-analyze action.
 - Two-column scrollable `SourceCard` grid with thumbnail, file/capture label, duration, and status badge.
 - Supported extensions are `.osv`, `.mp4`, `.mov`, `.m4v`, `.mkv`, and `.avi`; `.lrf` files are proxies, not source cards.
-- Selecting a source selects its card, returns the center to Preview, and opens that source’s Contact Sheet in the right Storyboard panel.
+- Selecting a source selects its card, returns the center to Preview, and opens that source’s Contact Sheet in the right Storyboard panel. Clicking the currently selected source card again unselects it and returns the right panel to the Storyline view.
 - The UI blocks source selection and timeline/storyboard editing during queued analysis.
 
 ### Preview — center
