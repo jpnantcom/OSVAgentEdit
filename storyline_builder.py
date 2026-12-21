@@ -28,6 +28,8 @@ PROMPT_FILES: dict[str, str] = {
 DEFAULT_TIME_GAP_MINUTES = 10.0
 DEFAULT_SAMPLE_INTERVAL_SEC = 2.0
 DEFAULT_MAX_SAMPLES_PER_CLIP = 24
+STORYLINE_THUMBNAIL_FRACTIONS: tuple[float, float, float, float] = (0.0, 0.3, 0.6, 0.9)
+STORYLINE_THUMBNAIL_VERSION = 1
 QUAD_YAWS: tuple[int, int, int, int] = (0, 90, 180, 270)
 
 CLIP_EVENT_SCHEMA: dict[str, Any] = {
@@ -271,6 +273,53 @@ def compute_sample_timestamps(
     return samples
 
 
+def build_clip_sample_thumbnails(
+    src: SourceMediaItem,
+    output_dir: str | Path,
+    *,
+    fetcher: Callable[..., list[tuple[int | None, Image.Image]]] = _fetch_yaw_tiles,
+) -> list[str] | list[list[str]]:
+    """Save thumbnail paths at the standard sample points, including each 360 yaw."""
+    output_path = Path(output_dir)
+    output_path.mkdir(parents=True, exist_ok=True)
+    duration = _source_duration(src)
+    clip_id = src.clip_id or Path(src.file_path).stem
+    source_path = Path(src.file_path)
+    is_360 = _is_clip_360(src)
+    clip_holder: dict[str, Any] = {}
+    samples: list[str] | list[list[str]] = []
+    try:
+        for fraction in STORYLINE_THUMBNAIL_FRACTIONS:
+            sample_sec = round(duration * fraction, 2)
+            prefix = f"sample_{int(fraction * 100):02d}"
+            if is_360:
+                tiles = fetcher(source_path, clip_id, sample_sec, True, clip_holder, 160, 90)
+                tile_by_yaw = {yaw: image for yaw, image in tiles if yaw is not None}
+                paths: list[str] = []
+                for yaw in QUAD_YAWS:
+                    image = tile_by_yaw.get(yaw)
+                    if image is None:
+                        raise RuntimeError(f"No {yaw}° thumbnail returned for {clip_id} at {sample_sec:.2f}s")
+                    target = output_path / f"{prefix}_{yaw:03d}.jpg"
+                    image.resize((160, 90), Image.Resampling.BILINEAR).save(
+                        target, format="JPEG", quality=82, optimize=True
+                    )
+                    paths.append(str(target))
+                samples.append(paths)
+            else:
+                tiles = fetcher(source_path, clip_id, sample_sec, False, clip_holder, 160, 90)
+                if not tiles:
+                    raise RuntimeError(f"No thumbnail returned for {clip_id} at {sample_sec:.2f}s")
+                target = output_path / f"{prefix}.jpg"
+                tiles[0][1].resize((160, 90), Image.Resampling.BILINEAR).save(
+                    target, format="JPEG", quality=82, optimize=True
+                )
+                samples.append(str(target))
+    finally:
+        _close_clip_holder(clip_holder)
+    return samples
+
+
 def _render_quad_image(
     tiles: list[tuple[int | None, Image.Image]],
     label: str,
@@ -430,6 +479,7 @@ def build_clip_2s_contact_sheet(
     thumb_path: str | Path | None = None,
     interval_sec: float = DEFAULT_SAMPLE_INTERVAL_SEC,
     max_samples: int = DEFAULT_MAX_SAMPLES_PER_CLIP,
+    sample_thumb_dir: str | Path | None = None,
     prefix: str | None = None,
     cols: int = 3,
     rows_per_page: int = 3,
@@ -457,6 +507,12 @@ def build_clip_2s_contact_sheet(
             if dist < best_mid_dist:
                 best_mid_dist = dist
                 mid_thumb = thumb.copy()
+
+        sample_paths = (
+            build_clip_sample_thumbnails(src, sample_thumb_dir, fetcher=fetcher)
+            if sample_thumb_dir is not None
+            else None
+        )
     finally:
         _close_clip_holder(clip_holder)
 
@@ -619,6 +675,8 @@ def build_storyline_groups(
                     "landmarks": [],
                     "city_country": "",
                     "thumb_path": "",
+                    "sample_thumb_paths": [],
+                    "sample_thumb_version": STORYLINE_THUMBNAIL_VERSION,
                 }
             )
         result_groups.append(group_entry)
@@ -644,16 +702,32 @@ def build_storyline_groups(
 
             safe_uid = re.sub(r"[^A-Za-z0-9_-]+", "_", src.source_uid or clip_id)
             thumb_file = thumb_root / f"{safe_uid}.jpg"
+            sample_thumb_dir = thumb_root / "samples" / safe_uid
             pages, saved_thumb = build_clip_2s_contact_sheet(
                 src,
                 work_path / grp["group_id"] / f"{c_idx:02d}_{safe_uid}",
                 thumb_path=thumb_file,
+                sample_thumb_dir=sample_thumb_dir,
                 interval_sec=sample_interval_sec,
                 max_samples=max_samples_per_clip,
                 fetcher=fetcher,
             )
             if saved_thumb:
                 clip_entry["thumb_path"] = str(saved_thumb)
+            clip_entry["sample_thumb_paths"] = (
+                [
+                    [
+                        str(sample_thumb_dir / f"sample_{int(fraction * 100):02d}_{yaw:03d}.jpg")
+                        for yaw in QUAD_YAWS
+                    ]
+                    for fraction in STORYLINE_THUMBNAIL_FRACTIONS
+                ]
+                if clip_entry["is_360"]
+                else [
+                    str(sample_thumb_dir / f"sample_{int(fraction * 100):02d}.jpg")
+                    for fraction in STORYLINE_THUMBNAIL_FRACTIONS
+                ]
+            )
 
             common_vars = {
                 "sample_interval_sec": f"{sample_interval_sec:g}",

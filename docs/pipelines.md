@@ -5,7 +5,7 @@
 Implemented by `app_ui.py`, `contact_card.py`, `ui_theme.py`, and `project_store.py`:
 
 1. `_scan_working_folder()` recursively searches for supported video extensions and skips `.LRF` plus configured generated/system directories.
-2. `extract_clip_thumbnail()` generates/reuses a thumbnail. The source-card cache is regenerable; `contact_sheet_view.py` has a separate bounded in-memory image cache for event thumbnails.
+2. `extract_clip_thumbnail()` generates/reuses a thumbnail. Saved projects store source-card images under `<project folder>/.storyline_thumbs/source_thumbnails`; only unsaved projects use the code-folder `.thumb_cache` fallback. Missing files are regenerated. `contact_sheet_view.py` has a separate bounded in-memory image cache for event thumbnails.
 3. `build_contact_card()` probes media with FFmpeg, preferring a same-stem `.LRF` proxy when available. It extracts 16 kHz audio when possible and optionally runs timestamped Whisper transcription (`biodatlab/whisper-th-medium-timestamp`, language `th`, by default) with Silero VAD.
 4. `compute_silence_spans()` complements merged speech ranges. Speech and silence are sorted into chronological events. Repeated ASR loops may be compressed in `transcript_clean`; the raw transcript remains available.
 5. UI analysis is sequential per queue. Contact-card results are attached to `SourceMediaItem`, sidecar JSON is attempted, and each source is upserted into DuckDB when the project has a path.

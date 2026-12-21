@@ -545,7 +545,7 @@ def extract_clip_thumbnail(
         except Exception:
             pass
 
-    # 2. App cache thumbnail (on D:\, never C:\)
+    # 2. Project-scoped cache thumbnail, with the app cache as an unsaved-project fallback.
     cached_file = (cache_dir / f"{src.stem}.jpg") if cache_dir else None
     if cached_file and cached_file.is_file():
         try:

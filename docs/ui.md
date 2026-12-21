@@ -32,7 +32,9 @@ Top region is a horizontally divided pane with three zones; the bottom region is
 ### Storyline — right
 
 - The Storyline groups are the primary panel when a project opens and when returning from a source Contact Sheet. **Storyline** creates groups; **Regenerate** rebuilds them.
-- Each group card shows its time/location, generated storyline, clips, and an **Add to Timeline** action aligned at the right of the group header. Adding a group drafts and judges only that group's sections, appends one group EDL without replacing existing timeline items, and changes the action to **Added**.
+- Each group card has a single-line time/location header with **Add to Timeline** aligned right, followed by the group storyline and one card per clip. Flat clips show four sampled frames at 0%, 30%, 60%, and 90% in one horizontal strip. 360 clips show four timestamp rows, each containing yaw 0°, 90°, 180°, and 270° thumbnails; analysis text follows the thumbnails.
+- The Storyline list virtualizes group cards in a scrollable Canvas: only visible cards plus one neighboring card are mounted as Tk widgets. Scroll/resize updates the visible window; thumbnail files are loaded only for mounted clip cards. Adding a group drafts and judges only that group's sections, appends one group EDL without replacing existing timeline items, and changes the action to **Added**.
+- Existing saved groups without current sample thumbnails refresh their frames from source media when the Storyline panel opens.
 - Clicking a source card opens its Contact Sheet with the existing full-width **Add To Timeline** per-source action and an **↑ Storyboard** return action. The contact-sheet EDL pipeline continues to show progress inline and preserves its Pass 1/2/3 preview behavior.
 
 The Contact Sheet renderer shows four yaw views for 360 media. Flat-media speech events show representative frames; flat silence uses one-second samples grouped in four-second blocks. The lower Add action is disabled when the source has no events.

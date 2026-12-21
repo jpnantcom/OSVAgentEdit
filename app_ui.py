@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 import threading
 import time
 import tkinter as tk
+from tkinter import font as tkfont
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from typing import TYPE_CHECKING, Any
 
@@ -231,11 +232,18 @@ class OSVAgentEditApp:
         self._llm_edl_running = False
         self._storyline_running = False
         self._storyline_groups_running = False
+        self._storyline_samples_running = False
         self._build_group_edls_running = False
         self._active_group_edl_id: str | None = None
         self._storyline_groups_visible = False
-        self._storyline_group_photos: dict[str, ImageTk.PhotoImage] = {}
         self._storyline_groups_data: list[dict[str, Any]] = []
+        self._storyline_group_widgets: dict[int, tuple[tk.Frame, int]] = {}
+        self._storyline_group_layout: list[tuple[float, float]] = []
+        self._storyline_group_heights: list[float] = []
+        self._storyline_group_canvas_width = 0
+        self._storyline_group_render_pending = False
+        self._storyline_header_font = tkfont.Font(root=root, font=FONTS["body_bold"])
+        self._storyline_body_font = tkfont.Font(root=root, font=FONTS["caption"])
         self._llm_edl_project: ProjectDocument | None = None
         self._llm_edl_source_path: str | None = None
         self._llm_edl_draft_id: str | None = None
@@ -502,14 +510,17 @@ class OSVAgentEditApp:
         groups_host = tk.Frame(self._sb_groups, bg=M3["surface_low"])
         groups_host.pack(fill=tk.BOTH, expand=True)
         self._groups_canvas = tk.Canvas(groups_host, bg=M3["surface_low"], highlightthickness=0, bd=0)
-        groups_scroll = ttk.Scrollbar(groups_host, orient=tk.VERTICAL, style="M3.Vertical.TScrollbar", command=self._groups_canvas.yview)
-        self._groups_inner = tk.Frame(self._groups_canvas, bg=M3["surface_low"], padx=6, pady=6)
-        self._groups_inner.bind("<Configure>", lambda _e: self._groups_canvas.configure(scrollregion=self._groups_canvas.bbox("all")))
-        self._groups_window = self._groups_canvas.create_window((0, 0), window=self._groups_inner, anchor="nw")
-        self._groups_canvas.bind("<Configure>", lambda e: self._groups_canvas.itemconfigure(self._groups_window, width=e.width))
-        self._groups_canvas.configure(yscrollcommand=groups_scroll.set)
+        self._groups_scrollbar = ttk.Scrollbar(
+            groups_host,
+            orient=tk.VERTICAL,
+            style="M3.Vertical.TScrollbar",
+            command=self._scroll_storyline_groups,
+        )
+        self._groups_canvas.configure(yscrollcommand=self._on_storyline_groups_scroll)
         self._groups_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        groups_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self._groups_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        self._groups_canvas.bind("<Configure>", self._on_storyline_groups_canvas_configure)
+        self._groups_canvas.bind_all("<MouseWheel>", self._on_storyline_groups_mousewheel, add="+")
         self._sb_contact = tk.Frame(self._sb_body, bg=M3["surface"])
         self._llm_progress_var = tk.StringVar(value="")
         self._llm_progress_label = tk.Label(
@@ -854,20 +865,27 @@ class OSVAgentEditApp:
             return
         self._start_analysis_queue([self.selected_src_idx], force_reanalyze=True)
 
+    def _thumbnail_cache_dir(self, project_path: Path | None) -> Path:
+        if project_path is not None:
+            return project_path.parent / ".storyline_thumbs" / "source_thumbnails"
+        return THUMB_CACHE_DIR
+
     def _load_existing_thumbnails_async(self) -> None:
         work = [(i, s.file_path) for i, s in enumerate(self.project.sources)]
         if not work:
             return
         wf = Path(self.project.working_folder) if self.project.working_folder else None
+        cache_dir = self._thumbnail_cache_dir(self.project.path)
         dll = self.renderer.dll_path
 
         def worker() -> None:
             for idx, fp in work:
                 if self._analysis_stop:
                     return
-                if fp.lower() in self._thumb_images:
+                cached_file = cache_dir / f"{Path(fp).stem}.jpg"
+                if fp.lower() in self._thumb_images and cached_file.is_file():
                     continue
-                im = extract_clip_thumbnail(fp, CARD_THUMB_W * 2, CARD_THUMB_H * 2, working_folder=wf, cache_dir=THUMB_CACHE_DIR, dll_path=dll)
+                im = extract_clip_thumbnail(fp, CARD_THUMB_W * 2, CARD_THUMB_H * 2, working_folder=wf, cache_dir=cache_dir, dll_path=dll)
                 self._thumb_images[fp.lower()] = im
                 self.root.after(0, lambda i=idx, p=fp, img=im: self._apply_card_thumbnail(i, p, img))
 
@@ -906,6 +924,7 @@ class OSVAgentEditApp:
         wf = Path(self.project.working_folder) if self.project.working_folder else None
         dll = self.renderer.dll_path
         db_path = self.project.path
+        cache_dir = self._thumbnail_cache_dir(db_path)
 
         for pos, (idx, file_path) in enumerate(work, start=1):
             if self._analysis_stop:
@@ -914,7 +933,7 @@ class OSVAgentEditApp:
             self.root.after(0, lambda i=idx, fp=file_path, p=pos: self._on_clip_analysis_started(i, fp, p))
 
             try:
-                im = extract_clip_thumbnail(src_path, 640, 360, working_folder=wf, cache_dir=THUMB_CACHE_DIR, dll_path=dll)
+                im = extract_clip_thumbnail(src_path, 640, 360, working_folder=wf, cache_dir=cache_dir, dll_path=dll)
                 self._thumb_images[file_path.lower()] = im
                 self.root.after(0, lambda i=idx, fp=file_path, img=im: self._apply_card_thumbnail(i, fp, img))
             except Exception:
@@ -1529,150 +1548,514 @@ class OSVAgentEditApp:
         busy = self._analyzing_sources or self._llm_edl_running or self._storyline_running or self._storyline_groups_running or self._build_group_edls_running
         self._build_groups_btn.set_enabled(bool(self.project.sources) and not busy)
         self._render_storyline_groups(groups)
+        self._ensure_storyline_samples(groups)
 
-    def _render_storyline_groups(self, groups: list[dict[str, Any]]) -> None:
-        for child in self._groups_inner.winfo_children():
-            child.destroy()
-        self._storyline_group_photos.clear()
-        if not groups:
-            tk.Label(
-                self._groups_inner,
-                text="No storyline groups yet.",
-                bg=M3["surface_low"],
-                fg=M3["on_surface_muted"],
-                font=FONTS["caption"],
-                anchor=tk.W,
-            ).pack(fill=tk.X, padx=4, pady=8)
+    def _wrap_storyline_text(self, text: str, font: tkfont.Font, width: int, max_lines: int) -> list[str]:
+        lines: list[str] = []
+        current = ""
+        for word in text.split():
+            candidate = f"{current} {word}".strip()
+            if current and font.measure(candidate) > width:
+                lines.append(current)
+                current = word
+            else:
+                current = candidate
+        if current:
+            lines.append(current)
+        if not lines:
+            return [""]
+        if len(lines) > max_lines:
+            lines = lines[:max_lines]
+            last = lines[-1]
+            while last and font.measure(f"{last}…") > width:
+                last = last[:-1]
+            lines[-1] = f"{last.rstrip()}…"
+        return lines
+
+    def _storyline_group_height_estimate(self, group: dict[str, Any], width: int) -> float:
+        card_width = max(240, width - 20)
+        text_width = max(120, card_width - 16)
+        height = 12 + 32
+        story = str(group.get("storyline") or "").strip()
+        if story:
+            height += len(self._wrap_storyline_text(story, self._storyline_body_font, card_width - 12, 3)) * 14 + 6
+        for clip in group.get("clips") or []:
+            height += 18
+            if clip.get("is_360"):
+                sample_width = max(52, min(240, (card_width - 72) // 4))
+                sample_height = round(sample_width * 9 / 16)
+                sample_strip_height = 4 * (sample_height + 4)
+            else:
+                sample_width = max(52, min(240, (card_width - 40) // 4))
+                sample_strip_height = round(sample_width * 9 / 16) + 4
+            height += 12 + sample_strip_height + 6
+            event = str(clip.get("event") or "…").strip()
+            height += len(self._wrap_storyline_text(event, self._storyline_body_font, text_width, 5)) * 14 + 4
+            meta_parts = [str(x).strip() for x in (clip.get("landmarks") or []) if str(x).strip()]
+            if str(clip.get("city_country") or "").strip():
+                meta_parts.append(str(clip["city_country"]).strip())
+            if meta_parts:
+                height += len(self._wrap_storyline_text(" | ".join(meta_parts), self._storyline_body_font, text_width, 2)) * 13 + 4
+            height += 8
+        return height + 10
+
+    def _rebuild_storyline_group_layout(self) -> None:
+        y = 6.0
+        self._storyline_group_layout.clear()
+        for height in self._storyline_group_heights:
+            self._storyline_group_layout.append((y, y + height))
+            y += height + 8
+        width = max(1, self._groups_canvas.winfo_width())
+        self._groups_canvas.configure(scrollregion=(0, 0, width, max(y, self._groups_canvas.winfo_height())))
+
+    def _destroy_storyline_group_widget(self, index: int) -> None:
+        mounted = self._storyline_group_widgets.pop(index, None)
+        if mounted is not None:
+            frame, window_id = mounted
+            self._groups_canvas.delete(window_id)
+            frame.destroy()
+
+    def _on_storyline_groups_scroll(self, first: str, last: str) -> None:
+        self._groups_scrollbar.set(first, last)
+        self._schedule_storyline_group_render()
+
+    def _scroll_storyline_groups(self, *args: Any) -> None:
+        self._groups_canvas.yview(*args)
+        self._render_visible_storyline_groups()
+
+    def _on_storyline_groups_mousewheel(self, event: tk.Event) -> str | None:
+        x = self._groups_canvas.winfo_rootx()
+        y = self._groups_canvas.winfo_rooty()
+        if not (x <= event.x_root < x + self._groups_canvas.winfo_width() and y <= event.y_root < y + self._groups_canvas.winfo_height()):
+            return None
+        self._groups_canvas.yview_scroll(int(-event.delta / 120), "units")
+        self._render_visible_storyline_groups()
+        return "break"
+
+    def _on_storyline_groups_canvas_configure(self, event: tk.Event) -> None:
+        if abs(event.width - self._storyline_group_canvas_width) < 8:
+            self._render_visible_storyline_groups()
+            return
+        top = self._groups_canvas.canvasy(0)
+        self._storyline_group_canvas_width = event.width
+        self._storyline_group_heights = [
+            self._storyline_group_height_estimate(group, max(280, event.width - 16))
+            for group in self._storyline_groups_data
+        ]
+        for index in list(self._storyline_group_widgets):
+            self._destroy_storyline_group_widget(index)
+        self._rebuild_storyline_group_layout()
+        total = max(1.0, self._storyline_group_layout[-1][1] if self._storyline_group_layout else 1.0)
+        self._groups_canvas.yview_moveto(min(1.0, top / total))
+        self._render_visible_storyline_groups()
+
+    def _schedule_storyline_group_render(self) -> None:
+        if self._storyline_group_render_pending:
+            return
+        self._storyline_group_render_pending = True
+        self.root.after_idle(self._render_visible_storyline_groups)
+
+    def _render_visible_storyline_groups(self) -> None:
+        self._storyline_group_render_pending = False
+        if not self._storyline_groups_visible or not self._groups_canvas.winfo_exists():
+            return
+        if not self._storyline_groups_data:
             return
 
-        for grp in groups:
-            hdr_time = str(grp.get("header_time") or "Unknown Time")
-            loc = str(grp.get("location") or "").strip() or "…"
-            header_text = f"[{hdr_time} - {loc} ]"
-            grp_frame = tk.Frame(
-                self._groups_inner,
-                bg=M3["surface_container"],
-                highlightthickness=1,
-                highlightbackground=M3["outline_variant"],
-                padx=8,
-                pady=6,
-            )
-            grp_frame.pack(fill=tk.X, pady=(0, 8))
-            header_row = tk.Frame(grp_frame, bg=M3["surface_container"])
-            header_row.pack(fill=tk.X, pady=(0, 4))
+        view_top = self._groups_canvas.canvasy(0)
+        view_bottom = view_top + max(1, self._groups_canvas.winfo_height())
+        first_visible = next(
+            (index for index, (_top, bottom) in enumerate(self._storyline_group_layout) if bottom >= view_top),
+            len(self._storyline_group_layout),
+        )
+        last_visible = next(
+            (index for index, (top, _bottom) in enumerate(self._storyline_group_layout[first_visible:], start=first_visible) if top > view_bottom),
+            len(self._storyline_group_layout),
+        )
+        start = max(0, first_visible - 1)
+        end = min(len(self._storyline_groups_data), last_visible + 1)
+        wanted = set(range(start, end))
+        for index in list(self._storyline_group_widgets):
+            if index not in wanted:
+                self._destroy_storyline_group_widget(index)
+
+        width = max(280, self._groups_canvas.winfo_width() - 16)
+        height_changed = False
+        for index in range(start, end):
+            if index not in self._storyline_group_widgets:
+                frame = self._build_storyline_group_card(self._storyline_groups_data[index], width)
+                window_id = self._groups_canvas.create_window(
+                    8,
+                    self._storyline_group_layout[index][0],
+                    window=frame,
+                    anchor=tk.NW,
+                    width=width,
+                )
+                frame.update_idletasks()
+                actual_height = float(frame.winfo_reqheight())
+                self._storyline_group_widgets[index] = (frame, window_id)
+                if abs(actual_height - self._storyline_group_heights[index]) > 2:
+                    self._storyline_group_heights[index] = actual_height
+                    height_changed = True
+
+        if height_changed:
+            self._rebuild_storyline_group_layout()
+        for index, (_frame, window_id) in self._storyline_group_widgets.items():
+            self._groups_canvas.coords(window_id, 8, self._storyline_group_layout[index][0])
+            self._groups_canvas.itemconfigure(window_id, width=width)
+        if height_changed:
+            self._schedule_storyline_group_render()
+
+    def _build_storyline_group_card(self, group: dict[str, Any], width: int) -> tk.Frame:
+        frame = tk.Frame(
+            self._groups_canvas,
+            bg=M3["surface_container"],
+            highlightthickness=1,
+            highlightbackground=M3["outline_variant"],
+            padx=8,
+            pady=6,
+        )
+        card_width = max(240, width - 20)
+        header_row = tk.Frame(frame, bg=M3["surface_container"])
+        header_row.pack(fill=tk.X, pady=(0, 4))
+
+        group_id = str(group.get("group_id") or "")
+        heading = f"{group.get('header_time') or 'Unknown Time'}  ·  {str(group.get('location') or '').strip() or '…'}"
+        heading_lines = self._wrap_storyline_text(heading, self._storyline_header_font, max(100, card_width - 135), 1)
+        tk.Label(
+            header_row,
+            text=heading_lines[0],
+            bg=M3["surface_container"],
+            fg=M3["primary"],
+            font=FONTS["body_bold"],
+            anchor=tk.W,
+            height=1,
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        already_added = any(
+            doc.schema_kind == "storyline_group_edl"
+            and isinstance(doc.raw, dict)
+            and str(doc.raw.get("group_id") or "") == group_id
+            for doc in self.project.edls
+        )
+        adding = self._active_group_edl_id == group_id
+        add_button = MaterialButton(
+            header_row,
+            text="Added" if already_added else ("Adding…" if adding else "Add to Timeline"),
+            variant="tonal" if already_added else "filled",
+            height=26,
+            padx=8,
+            bg=M3["surface_container"],
+            command=lambda gid=group_id: self._add_storyline_group_to_timeline(gid),
+        )
+        add_button.pack(side=tk.RIGHT, padx=(6, 0))
+        busy = self._analyzing_sources or self._llm_edl_running or self._storyline_running or self._storyline_groups_running or self._build_group_edls_running
+        add_button.set_enabled(bool(group_id) and not already_added and not busy)
+
+        storyline = str(group.get("storyline") or "").strip()
+        if storyline:
+            storyline_lines = self._wrap_storyline_text(storyline, self._storyline_body_font, card_width - 12, 3)
             tk.Label(
-                header_row,
-                text=header_text,
+                frame,
+                text="\n".join(storyline_lines),
                 bg=M3["surface_container"],
-                fg=M3["primary"],
-                font=FONTS["body_bold"],
+                fg=M3["on_surface_muted"],
+                font=("Segoe UI", 8, "italic"),
                 anchor=tk.W,
                 justify=tk.LEFT,
-                wraplength=165,
-            ).pack(side=tk.LEFT, fill=tk.X, expand=True)
-            group_id = str(grp.get("group_id") or "")
-            already_added = any(
-                doc.schema_kind == "storyline_group_edl"
-                and isinstance(doc.raw, dict)
-                and str(doc.raw.get("group_id") or "") == group_id
-                for doc in self.project.edls
-            )
-            adding = self._active_group_edl_id == group_id
-            add_button = MaterialButton(
-                header_row,
-                text="Added" if already_added else ("Adding…" if adding else "Add to Timeline"),
-                variant="tonal" if already_added else "filled",
-                height=26,
-                padx=8,
-                bg=M3["surface_container"],
-                command=lambda gid=group_id: self._add_storyline_group_to_timeline(gid),
-            )
-            add_button.pack(side=tk.RIGHT, padx=(6, 0))
-            busy = self._analyzing_sources or self._llm_edl_running or self._storyline_running or self._storyline_groups_running or self._build_group_edls_running
-            add_button.set_enabled(bool(group_id) and not already_added and not busy)
+                height=len(storyline_lines),
+                wraplength=card_width - 12,
+            ).pack(fill=tk.X, pady=(0, 6))
 
-            storyline_text = str(grp.get("storyline") or "").strip()
-            if storyline_text:
+        for clip in group.get("clips") or []:
+            clip_card = tk.Frame(
+                frame,
+                bg=M3["surface_low"],
+                highlightthickness=1,
+                highlightbackground=M3["outline_variant"],
+                padx=6,
+                pady=6,
+            )
+            clip_card.pack(fill=tk.X, pady=(0, 6))
+            clip_heading = str(clip.get("clip_id") or clip.get("filename") or "Clip").strip()
+            if clip.get("duration_sec") is not None:
+                clip_heading = f"{clip_heading}  ·  {float(clip['duration_sec']):.1f}s"
+            tk.Label(
+                clip_card,
+                text=clip_heading,
+                bg=M3["surface_low"],
+                fg=M3["on_surface_dim"],
+                font=FONTS["label"],
+                anchor=tk.W,
+            ).pack(fill=tk.X, pady=(0, 4))
+
+            raw_sample_paths = clip.get("sample_thumb_paths")
+            sample_paths = list(raw_sample_paths) if isinstance(raw_sample_paths, (list, tuple)) else []
+            sample_paths = (sample_paths + [""] * 4)[:4]
+            fallback_path = str(clip.get("thumb_path") or "")
+            source_path = str(clip.get("file_path") or "").lower()
+            is_360 = bool(clip.get("is_360"))
+            if is_360:
+                sample_width = max(52, min(240, (card_width - 72) // 4))
+                for sample_index, fraction in enumerate((0, 30, 60, 90)):
+                    sample_row = tk.Frame(clip_card, bg=M3["surface_low"])
+                    sample_row.pack(fill=tk.X, pady=(0, 2))
+                    tk.Label(
+                        sample_row,
+                        text=f"{fraction}%",
+                        bg=M3["surface_low"],
+                        fg=M3["on_surface_muted"],
+                        font=FONTS["mono_sm"],
+                        width=5,
+                        anchor=tk.W,
+                    ).pack(side=tk.LEFT, padx=(0, 4))
+                    yaw_paths = sample_paths[sample_index]
+                    if isinstance(yaw_paths, str):
+                        yaw_paths = [yaw_paths] * 4
+                    elif not isinstance(yaw_paths, (list, tuple)):
+                        yaw_paths = []
+                    yaw_paths = (list(yaw_paths) + [fallback_path] * 4)[:4]
+                    for yaw_path in yaw_paths:
+                        photo = self._load_storyline_group_thumb(
+                            str(yaw_path or ""),
+                            fallback_path,
+                            source_path,
+                            (sample_width, round(sample_width * 9 / 16)),
+                        )
+                        image_label = tk.Label(sample_row, image=photo, bg=M3["scrim"], bd=0)
+                        image_label.image = photo
+                        image_label.pack(side=tk.LEFT, padx=(0, 4))
+            else:
+                sample_strip = tk.Frame(clip_card, bg=M3["surface_low"])
+                sample_strip.pack(fill=tk.X, pady=(0, 4))
+                sample_width = max(52, min(240, (card_width - 40) // 4))
+                for sample_index, fraction in enumerate((0, 30, 60, 90)):
+                    sample_path = sample_paths[sample_index]
+                    if isinstance(sample_path, (list, tuple)):
+                        sample_path = sample_path[0] if sample_path else ""
+                    photo = self._load_storyline_group_thumb(
+                        str(sample_path or ""), fallback_path, source_path, (sample_width, round(sample_width * 9 / 16))
+                    )
+                    image_label = tk.Label(sample_strip, image=photo, bg=M3["scrim"], bd=0)
+                    image_label.image = photo
+                    image_label.pack(side=tk.LEFT, padx=(0, 4), anchor=tk.W)
+            event_text = str(clip.get("event") or "…").strip()
+            event_lines = self._wrap_storyline_text(event_text, self._storyline_body_font, card_width - 16, 5)
+            tk.Label(
+                clip_card,
+                text="\n".join(event_lines),
+                bg=M3["surface_low"],
+                fg=M3["on_surface"],
+                font=FONTS["caption"],
+                anchor=tk.W,
+                justify=tk.LEFT,
+                height=len(event_lines),
+                wraplength=card_width - 16,
+            ).pack(fill=tk.X, pady=(2, 0))
+
+            meta_parts = [str(item).strip() for item in (clip.get("landmarks") or []) if str(item).strip()]
+            city_country = str(clip.get("city_country") or "").strip()
+            if city_country:
+                meta_parts.append(city_country)
+            if meta_parts:
+                meta_text = " | ".join(meta_parts)
+                meta_lines = self._wrap_storyline_text(meta_text, self._storyline_body_font, card_width - 16, 2)
                 tk.Label(
-                    grp_frame,
-                    text=storyline_text,
-                    bg=M3["surface_container"],
+                    clip_card,
+                    text="\n".join(meta_lines),
+                    bg=M3["surface_low"],
                     fg=M3["on_surface_muted"],
-                    font=("Segoe UI", 8, "italic"),
+                    font=("Segoe UI", 8),
                     anchor=tk.W,
                     justify=tk.LEFT,
-                    wraplength=265,
-                ).pack(fill=tk.X, pady=(0, 6))
+                    height=len(meta_lines),
+                    wraplength=card_width - 16,
+                ).pack(fill=tk.X, pady=(3, 0))
+        return frame
 
-            for clip_entry in grp.get("clips") or []:
-                row = tk.Frame(grp_frame, bg=M3["surface_container"], pady=3)
-                row.pack(fill=tk.X)
+    def _load_storyline_group_thumb(
+        self,
+        sample_path: str,
+        fallback_path: str,
+        source_path: str,
+        size: tuple[int, int],
+    ) -> ImageTk.PhotoImage:
+        image: Image.Image | None = None
+        for candidate in (sample_path, fallback_path):
+            if candidate and Path(candidate).is_file():
+                try:
+                    with Image.open(candidate) as im:
+                        image = im.convert("RGB")
+                    break
+                except OSError:
+                    continue
+        if image is None and source_path in self._thumb_images:
+            image = self._thumb_images[source_path]
+        if image is None:
+            image = make_placeholder_thumb(*size, "360" if source_path.endswith(".osv") else "VID")
+        return ImageTk.PhotoImage(image.resize(size, Image.Resampling.BILINEAR), master=self._groups_canvas)
 
-                thumb_lbl = tk.Label(
-                    row,
-                    bg=M3["scrim"],
-                    width=96,
-                    height=54,
-                    bd=0,
-                    highlightthickness=1,
-                    highlightbackground=M3["outline_variant"],
-                )
-                thumb_lbl.pack(side=tk.LEFT, anchor=tk.N)
+    def _render_storyline_groups(self, groups: list[dict[str, Any]]) -> None:
+        old_top = self._groups_canvas.canvasy(0) if self._groups_canvas.winfo_exists() else 0.0
+        self._storyline_groups_data = groups
+        for index in list(self._storyline_group_widgets):
+            self._destroy_storyline_group_widget(index)
+        self._groups_canvas.delete("all")
 
-                thumb_photo: ImageTk.PhotoImage | None = None
-                thumb_path_s = str(clip_entry.get("thumb_path") or "").strip()
-                src_fp = str(clip_entry.get("file_path") or "").lower()
-                if thumb_path_s and Path(thumb_path_s).is_file():
-                    try:
-                        with Image.open(thumb_path_s) as im:
-                            thumb_photo = ImageTk.PhotoImage(im.convert("RGB").resize((96, 54), Image.Resampling.BILINEAR))
-                    except Exception:
-                        thumb_photo = None
-                if thumb_photo is None and src_fp in self._thumb_images:
-                    try:
-                        thumb_photo = ImageTk.PhotoImage(self._thumb_images[src_fp].resize((96, 54), Image.Resampling.BILINEAR))
-                    except Exception:
-                        thumb_photo = None
-                if thumb_photo is not None:
-                    key = str(clip_entry.get("source_uid") or clip_entry.get("clip_id") or id(row))
-                    self._storyline_group_photos[key] = thumb_photo
-                    thumb_lbl.configure(image=thumb_photo)
+        width = max(280, self._groups_canvas.winfo_width() - 16)
+        self._storyline_group_canvas_width = self._groups_canvas.winfo_width()
+        self._storyline_group_heights = [
+            self._storyline_group_height_estimate(group, width)
+            for group in groups
+        ]
+        self._rebuild_storyline_group_layout()
+        if not groups:
+            self._groups_canvas.create_text(
+                12,
+                14,
+                text="No storyline groups yet.",
+                fill=M3["on_surface_muted"],
+                font=FONTS["caption"],
+                anchor=tk.NW,
+            )
+            return
 
-                text_col = tk.Frame(row, bg=M3["surface_container"])
-                text_col.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(8, 0))
-                event_text = str(clip_entry.get("event") or "").strip() or "…"
-                tk.Label(
-                    text_col,
-                    text=f"- {event_text}",
-                    bg=M3["surface_container"],
-                    fg=M3["on_surface"],
-                    font=FONTS["caption"],
-                    anchor=tk.NW,
-                    justify=tk.LEFT,
-                    wraplength=165,
-                ).pack(fill=tk.X)
+        total = max(1.0, self._storyline_group_layout[-1][1])
+        self._groups_canvas.yview_moveto(min(1.0, old_top / total))
+        self._render_visible_storyline_groups()
 
-                landmarks = [str(x).strip() for x in (clip_entry.get("landmarks") or []) if str(x).strip()]
-                city_country = str(clip_entry.get("city_country") or "").strip()
-                meta_parts: list[str] = []
-                if landmarks:
-                    meta_parts.append(f"Landmarks: {', '.join(landmarks)}")
-                if city_country:
-                    meta_parts.append(city_country)
-                if meta_parts:
-                    tk.Label(
-                        text_col,
-                        text=" | ".join(meta_parts),
-                        bg=M3["surface_container"],
-                        fg=M3["on_surface_muted"],
-                        font=("Segoe UI", 8),
-                        anchor=tk.NW,
-                        justify=tk.LEFT,
-                        wraplength=165,
-                    ).pack(fill=tk.X, pady=(2, 0))
+    def _ensure_storyline_samples(self, groups: list[dict[str, Any]]) -> None:
+        if self._storyline_samples_running or self._storyline_groups_running or not groups:
+            return
+        expected_version = 1
+        expected_root = (
+            self.project.path.parent / ".storyline_thumbs" / "samples"
+            if self.project.path is not None
+            else THUMB_CACHE_DIR / "storyline" / "samples"
+        ).resolve()
 
-        self._groups_canvas.update_idletasks()
-        self._groups_canvas.configure(scrollregion=self._groups_canvas.bbox("all"))
+        def sample_file_is_current(path: Any) -> bool:
+            if not path:
+                return False
+            sample_path = Path(str(path))
+            if not sample_path.is_file():
+                return False
+            try:
+                sample_path.resolve().relative_to(expected_root)
+            except ValueError:
+                return False
+            return True
+
+        missing: list[tuple[str, SourceMediaItem]] = []
+        seen_uids: set[str] = set()
+        for group in groups:
+            for clip in group.get("clips") or []:
+                uid = str(clip.get("source_uid") or "")
+                if not uid or uid in seen_uids:
+                    continue
+                paths = clip.get("sample_thumb_paths") or []
+                expected_count = 4
+                if clip.get("is_360"):
+                    complete = (
+                        isinstance(paths, (list, tuple))
+                        and len(paths) == expected_count
+                        and all(
+                            isinstance(row, (list, tuple))
+                            and len(row) == 4
+                            and all(sample_file_is_current(path) for path in row)
+                            for row in paths
+                        )
+                    )
+                else:
+                    complete = (
+                        isinstance(paths, (list, tuple))
+                        and len(paths) == expected_count
+                        and all(sample_file_is_current(path) for path in paths)
+                    )
+                if clip.get("sample_thumb_version") == expected_version and complete:
+                    continue
+                source = next((item for item in self.project.sources if item.source_uid == uid), None)
+                if source is not None:
+                    missing.append((uid, source))
+                    seen_uids.add(uid)
+        if not missing:
+            return
+
+        project = self.project
+        self._storyline_samples_running = True
+        self._groups_progress_var.set(f"Refreshing timeline thumbnails for {len(missing)} clip(s)…")
+        threading.Thread(
+            target=self._run_storyline_samples_worker,
+            args=(project, missing),
+            daemon=True,
+        ).start()
+
+    def _run_storyline_samples_worker(
+        self,
+        project: ProjectDocument,
+        sources: list[tuple[str, SourceMediaItem]],
+    ) -> None:
+        updates: dict[str, list[str] | list[list[str]]] = {}
+        errors: list[str] = []
+        try:
+            from storyline_builder import build_clip_sample_thumbnails
+
+            thumb_root = (
+                project.path.parent / ".storyline_thumbs" / "samples"
+                if project.path is not None
+                else THUMB_CACHE_DIR / "storyline" / "samples"
+            )
+            for uid, source in sources:
+                safe_uid = "".join(char if char.isalnum() or char in "-_" else "_" for char in uid)
+                try:
+                    updates[uid] = build_clip_sample_thumbnails(source, thumb_root / safe_uid)
+                except Exception as exc:
+                    errors.append(f"{source.filename}: {exc}")
+        except Exception as exc:
+            errors.append(str(exc))
+
+        if not self._analysis_stop:
+            self.root.after(
+                0,
+                lambda p=project, u=updates, e=errors: self._finish_storyline_samples_worker(p, u, e),
+            )
+
+    def _finish_storyline_samples_worker(
+        self,
+        project: ProjectDocument,
+        updates: dict[str, list[str] | list[list[str]]],
+        errors: list[str],
+    ) -> None:
+        self._storyline_samples_running = False
+        if self.project is not project:
+            return
+        changed = False
+        group_sets = [self._storyline_groups_data, (project.storyline_plan or {}).get("time_groups") or []]
+        for groups in group_sets:
+            for group in groups:
+                for clip in group.get("clips") or []:
+                    uid = str(clip.get("source_uid") or "")
+                    if uid in updates:
+                        clip["sample_thumb_paths"] = updates[uid]
+                        clip["sample_thumb_version"] = 1
+                        changed = True
+        if changed:
+            plan = dict(project.storyline_plan or {})
+            plan["time_groups"] = self._storyline_groups_data
+            project.storyline_plan = plan
+            if project.path is not None:
+                try:
+                    save_project(project, project.path)
+                    self._mark_saved()
+                except Exception as exc:
+                    errors.append(f"Could not save refreshed Storyline thumbnails: {exc}")
+            if self._storyline_groups_visible:
+                self._render_storyline_groups(self._storyline_groups_data)
+        if errors:
+            message = "Thumbnail refresh failed: " + "; ".join(errors)
+            self._groups_progress_var.set(message)
+            self._global_status_var.set(message)
+        elif changed:
+            self._groups_progress_var.set(f"Refreshed Storyline thumbnails for {len(updates)} clip(s).")
 
     def _build_storyline_groups_clicked(self) -> None:
         if self._analyzing_sources or self._llm_edl_running or self._storyline_running or self._storyline_groups_running:
