@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime
 import json
 from pathlib import Path
 import sys
@@ -612,6 +613,7 @@ class OSVAgentEditApp:
             on_seek=self._set_playhead,
             on_segment_trimmed=self._on_timeline_segment_trimmed,
             on_toggle_section_included=self._toggle_section_included,
+            on_remove_edl=self._on_timeline_remove_edl,
             show_edl_view=True,
         )
         self.timeline_view.pack(fill=tk.BOTH, expand=True, padx=1, pady=1)
@@ -1271,8 +1273,12 @@ class OSVAgentEditApp:
 
         if draft_idx is None:
             project.add_edl(doc)
-            draft_idx = len(project.edls) - 1
             self._llm_edl_draft_id = doc.edl_id
+            self._sort_project_edls_by_time(project)
+            draft_idx = next(
+                (idx for idx, existing in enumerate(project.edls) if existing.edl_id == doc.edl_id),
+                len(project.edls) - 1,
+            )
         else:
             prev_doc = project.edls[draft_idx]
             doc.edl_id = prev_doc.edl_id
@@ -2279,6 +2285,106 @@ class OSVAgentEditApp:
         self._groups_progress_var.set(f"Done: {len(groups)} group(s), {sum(len(g.get('clips') or []) for g in groups)} clip(s).")
         self._global_status_var.set("Storyline Building complete.")
 
+    def _edl_sort_datetime(self, project: ProjectDocument, doc: EDLDocument) -> datetime | None:
+        raw = doc.raw if isinstance(doc.raw, dict) else {}
+
+        start_iso = str(raw.get("start_iso") or "").strip()
+        if start_iso:
+            try:
+                return datetime.fromisoformat(start_iso.replace("Z", "")).replace(tzinfo=None)
+            except ValueError:
+                pass
+
+        group_id = str(raw.get("group_id") or "").strip()
+        if group_id:
+            groups = self._storyline_groups_data or (project.storyline_plan or {}).get("time_groups") or []
+            for grp in groups:
+                if str(grp.get("group_id") or "") == group_id:
+                    g_iso = str(grp.get("start_iso") or "").strip()
+                    if g_iso:
+                        try:
+                            return datetime.fromisoformat(g_iso.replace("Z", "")).replace(tzinfo=None)
+                        except ValueError:
+                            pass
+                    break
+
+        from storyline_builder import parse_capture_datetime
+
+        candidate_paths: list[str] = []
+        raw_src = str(raw.get("source_path") or "").strip()
+        if raw_src:
+            candidate_paths.append(raw_src)
+        for clip in raw.get("clips") or []:
+            if isinstance(clip, dict) and clip.get("file_path"):
+                candidate_paths.append(str(clip["file_path"]))
+        for seg in doc.segments:
+            if seg.source_path:
+                candidate_paths.append(seg.source_path)
+
+        src_by_norm: dict[str, SourceMediaItem] = {}
+        for src in project.sources:
+            try:
+                key = str(Path(src.file_path).resolve()).lower()
+            except Exception:
+                key = src.file_path.lower()
+            src_by_norm[key] = src
+
+        best_dt: datetime | None = None
+        seen_paths: set[str] = set()
+        for path_str in candidate_paths:
+            try:
+                key = str(Path(path_str).resolve()).lower()
+            except Exception:
+                key = path_str.lower()
+            if key in seen_paths:
+                continue
+            seen_paths.add(key)
+            src = src_by_norm.get(key) or SourceMediaItem(source_uid="", file_path=path_str)
+            dt = parse_capture_datetime(src)
+            if dt is not None:
+                dt = dt.replace(tzinfo=None)
+                if best_dt is None or dt < best_dt:
+                    best_dt = dt
+        if best_dt is not None:
+            return best_dt
+
+        header_time = str(raw.get("header_time") or "").strip()
+        if header_time and header_time.lower() != "unknown time":
+            for fmt in ("%b %d, %H:%M", "%b %d, %H:%M:%S", "%H:%M:%S", "%H:%M"):
+                try:
+                    return datetime.strptime(header_time, fmt)
+                except ValueError:
+                    continue
+        return None
+
+    def _sort_project_edls_by_time(self, project: ProjectDocument) -> None:
+        if len(project.edls) <= 1:
+            return
+        selected_id = (
+            project.edls[self.selected_edl_idx].edl_id
+            if 0 <= self.selected_edl_idx < len(project.edls)
+            else None
+        )
+        keyed: list[tuple[int, datetime, int, EDLDocument]] = []
+        for orig_idx, doc in enumerate(project.edls):
+            dt = self._edl_sort_datetime(project, doc)
+            rank = 0 if dt is not None else 1
+            keyed.append((rank, dt or datetime.max, orig_idx, doc))
+        keyed.sort(key=lambda item: (item[0], item[1], item[2]))
+        new_order = [item[3] for item in keyed]
+        if [d.edl_id for d in new_order] != [d.edl_id for d in project.edls]:
+            project.edls[:] = new_order
+            if selected_id:
+                self.selected_edl_idx = next(
+                    (i for i, d in enumerate(project.edls) if d.edl_id == selected_id),
+                    -1,
+                )
+            summary = ", ".join(
+                f"{i}:{item[3].name}({item[1].isoformat(timespec='seconds') if item[0] == 0 else 'unknown'})"
+                for i, item in enumerate(keyed)
+            )
+            _debug_log(f"[TimelineSort] Reordered EDLs by time: {summary}")
+
     def _add_storyline_group_to_timeline(self, group_id: str) -> None:
         _debug_log(
             f"[AddGroupClick] group_id={group_id!r} analyzing={self._analyzing_sources} "
@@ -2343,6 +2449,7 @@ class OSVAgentEditApp:
             raw={
                 "group_id": group_id,
                 "header_time": header_time,
+                "start_iso": str(group.get("start_iso") or ""),
                 "location": location,
                 "storyline": str(group.get("storyline") or ""),
                 "clips": compact_clips,
@@ -2352,9 +2459,10 @@ class OSVAgentEditApp:
                 "total_judged": 0,
             },
         )
-        new_idx = len(project.edls)
         project.edls.append(live_doc)
-        self.selected_edl_idx = new_idx
+        self.selected_edl_idx = len(project.edls) - 1
+        self._sort_project_edls_by_time(project)
+        new_idx = self.selected_edl_idx
         self.selected_sec_idx = -1
         _debug_log(
             f"[AddGroupClick] Inserted live EDL doc id={live_doc.edl_id} at idx={new_idx} "
@@ -2572,6 +2680,7 @@ class OSVAgentEditApp:
             if final_doc is not None:
                 prev_clips = live_doc.raw.get("clips") if isinstance(live_doc.raw, dict) else None
                 prev_src = live_doc.raw.get("source_path") if isinstance(live_doc.raw, dict) else None
+                prev_iso = live_doc.raw.get("start_iso") if isinstance(live_doc.raw, dict) else None
                 live_doc.name = final_doc.name
                 live_doc.segments = final_doc.segments
                 live_doc.raw = dict(final_doc.raw)
@@ -2579,8 +2688,11 @@ class OSVAgentEditApp:
                     live_doc.raw["clips"] = prev_clips
                 if not live_doc.raw.get("source_path") and prev_src:
                     live_doc.raw["source_path"] = prev_src
+                if not live_doc.raw.get("start_iso") and prev_iso:
+                    live_doc.raw["start_iso"] = prev_iso
                 live_doc.raw["status"] = "ready"
                 self.selected_edl_idx = f_idx
+                self._sort_project_edls_by_time(project)
                 self.selected_sec_idx = min(max(0, self.selected_sec_idx), len(live_doc.segments) - 1) if live_doc.segments else -1
                 added_any = True
             else:
@@ -2588,10 +2700,10 @@ class OSVAgentEditApp:
                 self.selected_edl_idx = min(self.selected_edl_idx, len(project.edls) - 1)
                 self.selected_sec_idx = 0 if (self.selected_edl_idx >= 0 and project.edls[self.selected_edl_idx].segments) else -1
         elif final_doc is not None:
-            first_new_idx = len(project.edls)
             final_doc.raw["status"] = "ready"
             project.edls.append(final_doc)
-            self.selected_edl_idx = first_new_idx
+            self.selected_edl_idx = len(project.edls) - 1
+            self._sort_project_edls_by_time(project)
             self.selected_sec_idx = 0 if final_doc.segments else -1
             self.playhead_sec = 0.0
             added_any = True
@@ -3088,6 +3200,61 @@ class OSVAgentEditApp:
             self.selected_sec_idx = min(max(0, self.selected_sec_idx), len(self.project.edls[self.selected_edl_idx].segments) - 1)
             self.playhead_sec = self.project.start_time_for(self.selected_edl_idx, self.selected_sec_idx)
         self._draw_timeline()
+        if self.project.path is not None:
+            try:
+                save_project(self.project, self.project.path)
+                self._mark_saved()
+            except Exception:
+                pass
+
+    def _on_timeline_remove_edl(self, edl_idx: int) -> None:
+        if (
+            self._analyzing_sources
+            or self._llm_edl_running
+            or self._storyline_running
+            or self._storyline_groups_running
+            or self._build_group_edls_running
+        ):
+            return
+        n = len(self.project.edls)
+        if not (0 <= edl_idx < n):
+            return
+        if self.player.is_playing:
+            self._stop_playback()
+        removed = self.project.edls.pop(edl_idx)
+        _debug_log(
+            f"[TimelineRemove] Removed EDL idx={edl_idx} id={removed.edl_id} "
+            f"name={removed.name!r} remaining={len(self.project.edls)}"
+        )
+        new_n = len(self.project.edls)
+        if new_n == 0:
+            self.selected_edl_idx = -1
+            self.selected_sec_idx = -1
+            self.playhead_sec = 0.0
+            self._llm_preview_issue = ""
+        else:
+            if self.selected_edl_idx == edl_idx:
+                self.selected_edl_idx = min(edl_idx, new_n - 1)
+                sel_doc = self.project.edls[self.selected_edl_idx]
+                self.selected_sec_idx = 0 if sel_doc.segments else -1
+                self.playhead_sec = (
+                    self.project.start_time_for(self.selected_edl_idx, 0)
+                    if sel_doc.segments
+                    else 0.0
+                )
+                self._llm_preview_issue = ""
+            elif self.selected_edl_idx > edl_idx:
+                self.selected_edl_idx -= 1
+                sel_doc = self.project.edls[self.selected_edl_idx]
+                if sel_doc.segments and 0 <= self.selected_sec_idx < len(sel_doc.segments):
+                    self.playhead_sec = self.project.start_time_for(self.selected_edl_idx, self.selected_sec_idx)
+        self._rebuild_storyboard_tree()
+        if self._storyline_groups_visible:
+            self._render_storyline_groups(self._storyline_groups_data)
+        self._update_project_header()
+        self._update_storyline_buttons()
+        self._draw_timeline()
+        self._redraw_preview_canvas()
         if self.project.path is not None:
             try:
                 save_project(self.project, self.project.path)

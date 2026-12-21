@@ -7,6 +7,7 @@ from typing import Callable
 
 from PIL import Image, ImageTk
 
+from bootstrap_icons import BootstrapIconCache
 from edl_model import EDLDocument, EDLSegment
 from project_store import ProjectDocument
 from ui_theme import FONTS, M3, TIMELINE_PALETTES, make_hairline
@@ -14,9 +15,11 @@ from ui_theme import FONTS, M3, TIMELINE_PALETTES, make_hairline
 EDGE_HIT_PX = 7
 MIN_SEG_DUR = 0.2
 PAD_X = 18
-TOP_CARD_WIDTH = 340
+TOP_CARD_WIDTH = 372
 TOP_CARD_HEIGHT = 104
 TOP_CARD_GAP = 10
+TOP_EDGE_BTN_W = 20
+TOP_REMOVE_BTN_SIZE = 20
 TOP_THUMB_SIZE = (76, 44)
 EDL_PIXELS_PER_SECOND = 48.0
 
@@ -38,6 +41,7 @@ class DualTrackTimeline(tk.Frame):
         on_seek: Callable[[float], None],
         on_segment_trimmed: Callable[[int, int], None],
         on_toggle_section_included: Callable[[int, int], None] | None = None,
+        on_remove_edl: Callable[[int], None] | None = None,
         show_edl_view: bool = False,
     ) -> None:
         super().__init__(parent, bg=M3["surface"])
@@ -49,6 +53,7 @@ class DualTrackTimeline(tk.Frame):
         self._on_seek = on_seek
         self._on_segment_trimmed = on_segment_trimmed
         self._on_toggle_section_included = on_toggle_section_included
+        self._on_remove_edl = on_remove_edl
         self._show_edl_view = show_edl_view
 
         self._blocked = False
@@ -56,8 +61,12 @@ class DualTrackTimeline(tk.Frame):
         self._selected_sec_idx = -1
         self._playhead_sec = 0.0
 
-        # Top track geometry & drag-reorder state
+        # Top track geometry, action buttons & drag-reorder state
         self._top_boxes: list[tuple[float, float, int]] = []  # (x0, x1, edl_idx)
+        self._top_remove_btns: list[tuple[float, float, float, float, int]] = []
+        self._top_move_left_btns: list[tuple[float, float, float, float, int]] = []
+        self._top_move_right_btns: list[tuple[float, float, float, float, int]] = []
+        self._hovered_top_btn: tuple[str, int] | None = None
         self._top_photo_cache: dict[str, ImageTk.PhotoImage] = {}
         self._drag_edl_idx: int | None = None
         self._drag_edl_start_x = 0.0
@@ -70,6 +79,7 @@ class DualTrackTimeline(tk.Frame):
         self._bot_px_per_sec = EDL_PIXELS_PER_SECOND
 
         self._build_ui()
+        self._icon_cache = BootstrapIconCache(self._top_canvas)
 
     def _build_ui(self) -> None:
         # Top track header
@@ -102,6 +112,8 @@ class DualTrackTimeline(tk.Frame):
         self._top_canvas.pack(fill=tk.BOTH, expand=True)
         self._top_scroll.pack(fill=tk.X)
         self._top_canvas.bind("<Configure>", lambda _e: self.redraw())
+        self._top_canvas.bind("<Motion>", self._on_top_hover)
+        self._top_canvas.bind("<Leave>", self._on_top_leave)
         self._top_canvas.bind("<ButtonPress-1>", self._on_top_press)
         self._top_canvas.bind("<B1-Motion>", self._on_top_drag)
         self._top_canvas.bind("<ButtonRelease-1>", self._on_top_release)
@@ -198,6 +210,9 @@ class DualTrackTimeline(tk.Frame):
         c = self._top_canvas
         c.delete("all")
         self._top_boxes.clear()
+        self._top_remove_btns.clear()
+        self._top_move_left_btns.clear()
+        self._top_move_right_btns.clear()
         w, h = max(1, c.winfo_width()), max(1, c.winfo_height())
 
         proj = self._get_project()
@@ -219,6 +234,7 @@ class DualTrackTimeline(tk.Frame):
         c.configure(scrollregion=(0, 0, content_w, h))
         y0 = (h - TOP_CARD_HEIGHT) // 2
         y1 = y0 + TOP_CARD_HEIGHT
+        total_edls = len(proj.edls)
 
         for edl_idx, doc in enumerate(proj.edls):
             x0 = PAD_X + edl_idx * (TOP_CARD_WIDTH + TOP_CARD_GAP)
@@ -256,16 +272,70 @@ class DualTrackTimeline(tk.Frame):
             )
             c.create_rectangle(x0 + 1, y0 + 1, x1 - 1, y0 + 3, fill=color, outline=color)
 
+            # Edge reorder buttons (left & right) and top-right remove button using Bootstrap 5 icons
+            inner_x0 = x0 + TOP_EDGE_BTN_W + 6
+            inner_x1 = x1 - TOP_EDGE_BTN_W - 6
+            arrow_y0 = y0 + TOP_REMOVE_BTN_SIZE + 9
+            arrow_y1 = y1 - 3
+
+            # Left edge: move before previous group
+            can_left = (not self._blocked) and (edl_idx > 0)
+            lx0, lx1 = x0 + 2, x0 + TOP_EDGE_BTN_W + 1
+            left_hovered = can_left and self._hovered_top_btn == ("left", edl_idx)
+            c.create_rectangle(
+                lx0, arrow_y0, lx1, arrow_y1,
+                fill=M3["surface_highest"] if left_hovered else M3["surface_container"],
+                outline=M3["primary"] if left_hovered else M3["outline_variant"],
+                width=1,
+            )
+            left_color = M3["primary"] if left_hovered else (M3["on_surface"] if can_left else M3["outline_variant"])
+            left_icon = self._icon_cache.get("chevron-left", size=12, color=left_color)
+            c.create_image((lx0 + lx1) / 2, (arrow_y0 + arrow_y1) / 2, image=left_icon, anchor=tk.CENTER)
+            self._top_move_left_btns.append((lx0, arrow_y0, lx1, arrow_y1, edl_idx))
+
+            # Right edge: move after next group
+            can_right = (not self._blocked) and (edl_idx < total_edls - 1)
+            rx0, rx1 = x1 - TOP_EDGE_BTN_W - 1, x1 - 2
+            right_hovered = can_right and self._hovered_top_btn == ("right", edl_idx)
+            c.create_rectangle(
+                rx0, arrow_y0, rx1, arrow_y1,
+                fill=M3["surface_highest"] if right_hovered else M3["surface_container"],
+                outline=M3["primary"] if right_hovered else M3["outline_variant"],
+                width=1,
+            )
+            right_color = M3["primary"] if right_hovered else (M3["on_surface"] if can_right else M3["outline_variant"])
+            right_icon = self._icon_cache.get("chevron-right", size=12, color=right_color)
+            c.create_image((rx0 + rx1) / 2, (arrow_y0 + arrow_y1) / 2, image=right_icon, anchor=tk.CENTER)
+            self._top_move_right_btns.append((rx0, arrow_y0, rx1, arrow_y1, edl_idx))
+
+            # Top-right corner: remove group from timeline
+            can_remove = (not self._blocked) and (self._on_remove_edl is not None)
+            rm_x0 = x1 - TOP_REMOVE_BTN_SIZE - 3
+            rm_y0 = y0 + 5
+            rm_x1 = x1 - 3
+            rm_y1 = rm_y0 + TOP_REMOVE_BTN_SIZE
+            rm_hovered = can_remove and self._hovered_top_btn == ("remove", edl_idx)
+            c.create_rectangle(
+                rm_x0, rm_y0, rm_x1, rm_y1,
+                fill=M3["error_container"] if rm_hovered else M3["surface_container"],
+                outline=M3["error"] if rm_hovered else M3["outline_variant"],
+                width=1,
+            )
+            rm_color = M3["error"] if rm_hovered else (M3["on_surface_muted"] if can_remove else M3["outline_variant"])
+            rm_icon = self._icon_cache.get("x-lg", size=10, color=rm_color)
+            c.create_image((rm_x0 + rm_x1) / 2, (rm_y0 + rm_y1) / 2, image=rm_icon, anchor=tk.CENTER)
+            self._top_remove_btns.append((rm_x0, rm_y0, rm_x1, rm_y1, edl_idx))
+
             label = doc.name or (doc.path.stem if doc.path else f"Group {edl_idx + 1}")
-            if len(label) > 32:
-                label = f"{label[:29]}…"
-            text_x = x0 + TOP_THUMB_SIZE[0] + 16
+            if len(label) > 30:
+                label = f"{label[:27]}…"
+            text_x = inner_x0 + TOP_THUMB_SIZE[0] + 8
             first_source = next((seg.source_path for seg in doc.segments if seg.source_path), "")
             if not first_source:
                 first_source = str(raw_doc.get("source_path") or "")
             thumbnail = self._get_thumbnail(first_source) if first_source else None
             if thumbnail is None:
-                thumb_x0, thumb_y0 = x0 + 8, y0 + 9
+                thumb_x0, thumb_y0 = inner_x0, y0 + 9
                 thumb_x1, thumb_y1 = thumb_x0 + TOP_THUMB_SIZE[0], thumb_y0 + TOP_THUMB_SIZE[1]
                 c.create_rectangle(thumb_x0, thumb_y0, thumb_x1, thumb_y1, fill=M3["surface_highest"], outline=M3["outline_variant"])
                 media_label = "GRP" if doc.schema_kind == "storyline_group_edl" else (Path(first_source).suffix.upper().lstrip(".") if first_source else "EDL")
@@ -276,7 +346,7 @@ class DualTrackTimeline(tk.Frame):
                     fitted = thumbnail.convert("RGB").resize(TOP_THUMB_SIZE, Image.Resampling.BILINEAR)
                     photo = ImageTk.PhotoImage(fitted, master=c)
                     self._top_photo_cache[first_source.lower()] = photo
-                c.create_image(x0 + 8, y0 + 9, image=photo, anchor=tk.NW)
+                c.create_image(inner_x0, y0 + 9, image=photo, anchor=tk.NW)
 
             inc_n = sum(1 for s in doc.segments if not (isinstance(s.raw, dict) and s.raw.get("included") is False))
             tot_n = len(doc.segments)
@@ -333,10 +403,10 @@ class DualTrackTimeline(tk.Frame):
                     if cname and cname not in clip_names:
                         clip_names.append(cname)
             clips_text = f"Clips ({len(clip_names)}): {', '.join(clip_names)}" if clip_names else "Clips: (none)"
-            if len(clips_text) > 52:
-                clips_text = clips_text[:49] + "…"
+            if len(clips_text) > 50:
+                clips_text = clips_text[:47] + "…"
             c.create_text(
-                x0 + 8, y0 + 61,
+                inner_x0, y0 + 61,
                 text=clips_text,
                 anchor=tk.W,
                 fill=M3["primary"],
@@ -347,15 +417,15 @@ class DualTrackTimeline(tk.Frame):
             analysis_text = str(raw_doc.get("storyline") or "").strip().replace("\n", " ")
             if not analysis_text:
                 analysis_text = "Drafting group analysis…" if is_group_judging else "No group analysis yet."
-            if len(analysis_text) > 105:
-                analysis_text = analysis_text[:102] + "…"
+            if len(analysis_text) > 100:
+                analysis_text = analysis_text[:97] + "…"
             c.create_text(
-                x0 + 8, y0 + 73,
+                inner_x0, y0 + 73,
                 text=analysis_text,
                 anchor=tk.NW,
                 fill=M3["on_surface_muted"],
                 font=("Segoe UI", 7),
-                width=TOP_CARD_WIDTH - 16,
+                width=max(80, inner_x1 - inner_x0),
                 justify=tk.LEFT,
             )
 
@@ -368,6 +438,46 @@ class DualTrackTimeline(tk.Frame):
                 ix = self._top_boxes[self._drop_insert_idx][0]
             c.create_line(ix, 4, ix, h - 4, fill=M3["primary_hover"], width=3)
 
+    def _hit_top_btn(self, x: float, y: float) -> tuple[str, int] | None:
+        for bx0, by0, bx1, by1, edl_idx in self._top_remove_btns:
+            if bx0 <= x <= bx1 and by0 <= y <= by1:
+                return ("remove", edl_idx)
+        for bx0, by0, bx1, by1, edl_idx in self._top_move_left_btns:
+            if bx0 <= x <= bx1 and by0 <= y <= by1:
+                return ("left", edl_idx)
+        for bx0, by0, bx1, by1, edl_idx in self._top_move_right_btns:
+            if bx0 <= x <= bx1 and by0 <= y <= by1:
+                return ("right", edl_idx)
+        return None
+
+    def _on_top_hover(self, event: tk.Event) -> None:
+        if self._blocked or self._drag_edl_moved:
+            return
+        px = self._top_canvas.canvasx(event.x)
+        py = self._top_canvas.canvasy(event.y)
+        hit = self._hit_top_btn(px, py)
+        total = len(self._get_project().edls)
+        if hit is not None:
+            kind, idx = hit
+            enabled = (
+                (kind == "remove" and self._on_remove_edl is not None)
+                or (kind == "left" and idx > 0)
+                or (kind == "right" and idx < total - 1)
+            )
+            if not enabled:
+                hit = None
+        if hit != self._hovered_top_btn:
+            self._hovered_top_btn = hit
+            self._top_canvas.configure(cursor="hand2" if hit is not None else "arrow")
+            self._draw_top()
+
+    def _on_top_leave(self, _event: tk.Event) -> None:
+        if self._hovered_top_btn is not None:
+            self._hovered_top_btn = None
+            if not self._drag_edl_moved:
+                self._top_canvas.configure(cursor="arrow")
+            self._draw_top()
+
     def _hit_top_edl(self, x: float) -> int | None:
         for x0, x1, edl_idx in self._top_boxes:
             if x0 <= x <= x1:
@@ -378,6 +488,24 @@ class DualTrackTimeline(tk.Frame):
         if self._blocked:
             return
         pointer_x = self._top_canvas.canvasx(event.x)
+        pointer_y = self._top_canvas.canvasy(event.y)
+        btn_hit = self._hit_top_btn(pointer_x, pointer_y)
+        if btn_hit is not None:
+            kind, edl_idx = btn_hit
+            total = len(self._get_project().edls)
+            if kind == "remove":
+                if self._on_remove_edl is not None:
+                    self._on_remove_edl(edl_idx)
+                return
+            if kind == "left":
+                if edl_idx > 0:
+                    self._on_reorder_edl(edl_idx, edl_idx - 1)
+                return
+            if kind == "right":
+                if edl_idx < total - 1:
+                    self._on_reorder_edl(edl_idx, edl_idx + 1)
+                return
+
         idx = self._hit_top_edl(pointer_x)
         if idx is None:
             return

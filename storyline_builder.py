@@ -1054,6 +1054,7 @@ def build_group_edls_from_storyline(
                     raw={
                         "group_id": group_id,
                         "header_time": header_time,
+                        "start_iso": str(out_grp.get("start_iso") or ""),
                         "location": location,
                         "storyline": group_storyline,
                         "clips": compact_clips,
