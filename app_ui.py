@@ -554,11 +554,19 @@ class OSVAgentEditApp:
         self._preview_pane = tk.Frame(self._center_stack, bg=M3["surface"], padx=12, pady=12)
         self._preview_pane.pack(fill=tk.BOTH, expand=True)
 
-        self.preview_canvas = tk.Canvas(self._preview_pane, bg=M3["scrim"], highlightthickness=1, highlightbackground=M3["outline_variant"])
+        self.preview_canvas = tk.Canvas(self._preview_pane, bg=M3["scrim"], highlightthickness=1, highlightbackground=M3["outline_variant"], cursor="crosshair")
         self.preview_canvas.pack(fill=tk.BOTH, expand=True)
+        self._preview_dragging = False
+        self._preview_drag_start: tuple[float, float, float, float] | None = None
         self.preview_canvas.bind("<Configure>", lambda _e: self._redraw_preview_canvas())
+        self.preview_canvas.bind("<ButtonPress-1>", self._on_preview_drag_start)
+        self.preview_canvas.bind("<B1-Motion>", self._on_preview_drag_move)
+        self.preview_canvas.bind("<ButtonRelease-1>", self._on_preview_drag_end)
+        self.preview_canvas.bind("<MouseWheel>", self._on_preview_wheel)
+        self.preview_canvas.bind("<Button-4>", self._on_preview_wheel)
+        self.preview_canvas.bind("<Button-5>", self._on_preview_wheel)
 
-        ctrl = tk.Frame(self._preview_pane, bg=M3["surface"], pady=10)
+        ctrl = tk.Frame(self._preview_pane, bg=M3["surface"], pady=8)
         ctrl.pack(fill=tk.X)
         self._reframe_ctrl_frame = ctrl
         self._reframe_scales: list[tk.Scale] = []
@@ -569,30 +577,20 @@ class OSVAgentEditApp:
         self.size_var = tk.StringVar(value="640x360")
         self.use_proxy_var = tk.BooleanVar(value=False)
 
-        self._add_slider(ctrl, "Yaw", self.yaw_var, -180, 180, 0)
-        self._add_slider(ctrl, "Pitch", self.pitch_var, -90, 90, 1)
-        self._add_slider(ctrl, "FOV", self.fov_var, 50, 140, 2)
-
-        stab_col = tk.Frame(ctrl, bg=M3["surface"])
-        stab_col.grid(row=0, column=3, sticky="ew", padx=(10, 0))
-        tk.Label(stab_col, text="STAB", bg=M3["surface"], fg=M3["on_surface_dim"], font=("Segoe UI", 7, "bold")).pack(anchor=tk.W)
-        stab_cb = ttk.Combobox(stab_col, textvariable=self.stab_var, values=("off", "horizon", "full", "smooth", "smooth-horizon"), width=11, state="readonly", style="M3.TCombobox")
-        stab_cb.pack(anchor=tk.W, pady=(4, 0))
-        stab_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_reframe_changed())
-        self._reframe_stab_cb = stab_cb
-
-        kf_col = tk.Frame(ctrl, bg=M3["surface"])
-        kf_col.grid(row=0, column=4, sticky="ew", padx=(10, 0))
+        self._reframe_readout_var = tk.StringVar(value="Yaw 180°  ·  Pitch 0°  ·  FOV 115°")
         self.kf_status_var = tk.StringVar(value="KF: Static")
-        tk.Label(kf_col, textvariable=self.kf_status_var, bg=M3["surface"], fg=M3["on_surface_dim"], font=("Segoe UI", 7, "bold")).pack(anchor=tk.W)
-        kf_btns = tk.Frame(kf_col, bg=M3["surface"])
-        kf_btns.pack(anchor=tk.W, pady=(3, 0))
-        self._reframe_kf_add_btn = MaterialButton(kf_btns, text="+ KF", variant="tonal", height=26, padx=10, bg=M3["surface"], command=self._add_or_update_keyframe)
-        self._reframe_kf_add_btn.pack(side=tk.LEFT, padx=(0, 4))
-        self._reframe_kf_rm_btn = MaterialButton(kf_btns, text="- KF", variant="outlined", height=26, padx=10, bg=M3["surface"], command=self._remove_keyframe)
-        self._reframe_kf_rm_btn.pack(side=tk.LEFT)
-        for c in range(3):
-            ctrl.columnconfigure(c, weight=1)
+        readout_box = tk.Frame(ctrl, bg=M3["surface"])
+        readout_box.pack(side=tk.LEFT)
+        tk.Label(readout_box, textvariable=self._reframe_readout_var, bg=M3["surface"], fg=M3["on_surface"], font=FONTS["mono_sm"]).pack(anchor=tk.W)
+        tk.Label(readout_box, text="Drag preview to pan Yaw/Pitch  ·  Scroll to zoom FOV  ·  Auto-keyframes on change", bg=M3["surface"], fg=M3["on_surface_dim"], font=("Segoe UI", 7)).pack(anchor=tk.W)
+
+        kf_nav = tk.Frame(ctrl, bg=M3["surface"])
+        kf_nav.pack(side=tk.RIGHT)
+        tk.Label(kf_nav, textvariable=self.kf_status_var, bg=M3["surface"], fg=M3["on_surface_dim"], font=("Segoe UI", 7, "bold")).pack(side=tk.LEFT, padx=(0, 8))
+        self._prev_reframe_btn = MaterialButton(kf_nav, text="⏮ Prev Reframe", variant="tonal", height=26, padx=10, radius=8, bg=M3["surface"], command=self._snap_prev_reframe)
+        self._prev_reframe_btn.pack(side=tk.LEFT, padx=(0, 4))
+        self._next_reframe_btn = MaterialButton(kf_nav, text="Next Reframe ⏭", variant="tonal", height=26, padx=10, radius=8, bg=M3["surface"], command=self._snap_next_reframe)
+        self._next_reframe_btn.pack(side=tk.LEFT)
 
         self._reframe_busy_overlay = tk.Frame(
             ctrl,
@@ -657,7 +655,10 @@ class OSVAgentEditApp:
             on_remove_edl=self._on_timeline_remove_edl,
             get_dll_path=lambda: self.renderer.dll_path,
             show_edl_view=True,
+            stab_var=self.stab_var,
+            on_stab_changed=self._on_group_stab_changed,
         )
+        self._reframe_stab_cb = self.timeline_view._stab_cb
         self.timeline_view.pack(fill=tk.BOTH, expand=True, padx=1, pady=1)
 
     def _add_slider(self, parent: tk.Frame, label: str, var: tk.DoubleVar, lo: float, hi: float, col: int) -> None:
@@ -1177,7 +1178,170 @@ class OSVAgentEditApp:
         scale = min(cw / iw, ch / ih)
         self._photo = ImageTk.PhotoImage(self._current_image.resize((max(1, int(iw * scale)), max(1, int(ih * scale))), Image.Resampling.BILINEAR))
         c.create_image(cw // 2, ch // 2, image=self._photo, anchor=tk.CENTER)
+        if hasattr(self, "_reframe_readout_var"):
+            self._reframe_readout_var.set(f"Yaw {self.yaw_var.get():.0f}°  ·  Pitch {self.pitch_var.get():.0f}°  ·  FOV {self.fov_var.get():.0f}°")
+        if getattr(self, "_preview_dragging", False):
+            self._draw_3d_orientation_sphere(c, cw, ch)
         self._draw_llm_preview_issue(c, cw, ch)
+
+    def _on_preview_drag_start(self, event: tk.Event) -> None:
+        if self._analyzing_sources or self._llm_edl_running or self._storyline_running or self._reframe_running:
+            return
+        cur = self._current_segment()
+        if not cur:
+            return
+        self._preview_dragging = True
+        self._preview_drag_start = (float(event.x), float(event.y), float(self.yaw_var.get()), float(self.pitch_var.get()))
+        self.preview_canvas.configure(cursor="fleur")
+        self._redraw_preview_canvas()
+
+    def _on_preview_drag_move(self, event: tk.Event) -> None:
+        if not getattr(self, "_preview_dragging", False) or getattr(self, "_preview_drag_start", None) is None:
+            return
+        sx, sy, s_yaw, s_pitch = self._preview_drag_start
+        cw = max(120, self.preview_canvas.winfo_width())
+        fov = float(self.fov_var.get())
+        deg_per_px = max(0.08, fov / float(cw))
+        dx = float(event.x) - sx
+        dy = float(event.y) - sy
+        new_yaw = ((s_yaw - dx * deg_per_px) + 180.0) % 360.0 - 180.0
+        new_pitch = max(-90.0, min(90.0, s_pitch + dy * deg_per_px))
+        self._updating_controls = True
+        self.yaw_var.set(new_yaw)
+        self.pitch_var.set(new_pitch)
+        self._updating_controls = False
+        self._on_reframe_changed()
+        self._redraw_preview_canvas()
+
+    def _on_preview_drag_end(self, _event: tk.Event) -> None:
+        if not getattr(self, "_preview_dragging", False):
+            return
+        self._preview_dragging = False
+        self._preview_drag_start = None
+        self.preview_canvas.configure(cursor="crosshair")
+        self._redraw_preview_canvas()
+        self._schedule_render(immediate=True)
+        self._save_project_quietly()
+
+    def _on_preview_wheel(self, event: tk.Event) -> None:
+        if self._analyzing_sources or self._llm_edl_running or self._storyline_running or self._reframe_running:
+            return
+        cur = self._current_segment()
+        if not cur:
+            return
+        if hasattr(event, "num") and event.num == 4:
+            step = -5.0
+        elif hasattr(event, "num") and event.num == 5:
+            step = 5.0
+        else:
+            delta = float(getattr(event, "delta", 0))
+            if delta == 0:
+                return
+            step = -5.0 if delta > 0 else 5.0
+        new_fov = max(50.0, min(140.0, float(self.fov_var.get()) + step))
+        self._updating_controls = True
+        self.fov_var.set(new_fov)
+        self._updating_controls = False
+        self._on_reframe_changed()
+        self._redraw_preview_canvas()
+
+    def _draw_3d_orientation_sphere(self, canvas: tk.Canvas, cw: int, ch: int) -> None:
+        import math
+
+        cx = cw / 2.0
+        cy = ch / 2.0
+        radius = max(48.0, min(130.0, min(cw, ch) * 0.28))
+        yaw_deg = float(self.yaw_var.get())
+        pitch_deg = float(self.pitch_var.get())
+        fov_deg = float(self.fov_var.get())
+        yaw_r = math.radians(yaw_deg)
+        pitch_r = math.radians(pitch_deg)
+        cos_y, sin_y = math.cos(yaw_r), math.sin(yaw_r)
+        cos_p, sin_p = math.cos(pitch_r), math.sin(pitch_r)
+
+        def project(lat_deg: float, lon_deg: float) -> tuple[float, float, float]:
+            lat = math.radians(lat_deg)
+            lon = math.radians(lon_deg)
+            x = math.cos(lat) * math.sin(lon)
+            y = math.sin(lat)
+            z = math.cos(lat) * math.cos(lon)
+            # Rotate by -yaw around Y, then -pitch around X
+            xr = x * cos_y - z * sin_y
+            zr = x * sin_y + z * cos_y
+            yr = y * cos_p + zr * sin_p
+            zf = -y * sin_p + zr * cos_p
+            return cx + xr * radius, cy - yr * radius, zf
+
+        # Outer sphere boundary
+        canvas.create_oval(
+            cx - radius, cy - radius, cx + radius, cy + radius,
+            outline=M3["outline"], width=2, fill="",
+        )
+
+        # Draw latitude parallels (-45, 0 horizon, +45)
+        for lat in (-45, 0, 45):
+            is_horizon = lat == 0
+            pts: list[float] = []
+            for lon in range(-180, 181, 10):
+                px, py, zf = project(lat, lon)
+                if zf >= -0.05:
+                    pts.extend((px, py))
+                else:
+                    if len(pts) >= 4:
+                        canvas.create_line(
+                            *pts,
+                            fill=M3["warning"] if is_horizon else M3["outline_variant"],
+                            width=2 if is_horizon else 1,
+                            smooth=True,
+                        )
+                    pts = []
+            if len(pts) >= 4:
+                canvas.create_line(
+                    *pts,
+                    fill=M3["warning"] if is_horizon else M3["outline_variant"],
+                    width=2 if is_horizon else 1,
+                    smooth=True,
+                )
+
+        # Draw longitude meridians every 45 deg (middle vertical 0 deg highlighted)
+        for lon in (-135, -90, -45, 0, 45, 90, 135, 180):
+            is_mid = lon == 0
+            pts = []
+            for lat in range(-90, 91, 10):
+                px, py, zf = project(lat, lon)
+                if zf >= -0.05:
+                    pts.extend((px, py))
+                else:
+                    if len(pts) >= 4:
+                        canvas.create_line(
+                            *pts,
+                            fill=M3["primary"] if is_mid else M3["outline_variant"],
+                            width=2 if is_mid else 1,
+                            smooth=True,
+                        )
+                    pts = []
+            if len(pts) >= 4:
+                canvas.create_line(
+                    *pts,
+                    fill=M3["primary"] if is_mid else M3["outline_variant"],
+                    width=2 if is_mid else 1,
+                    smooth=True,
+                )
+
+        # Static screen-center crosshair lines (horizontal/vertical middle guides)
+        canvas.create_line(cx - radius, cy, cx + radius, cy, fill=M3["on_surface_muted"], dash=(3, 3), width=1)
+        canvas.create_line(cx, cy - radius, cx, cy + radius, fill=M3["on_surface_muted"], dash=(3, 3), width=1)
+        canvas.create_oval(cx - 3, cy - 3, cx + 3, cy + 3, fill=M3["warning"], outline=M3["scrim"])
+
+        # Orientation badge below the sphere
+        badge_y = min(ch - 18, cy + radius + 14)
+        canvas.create_text(
+            cx, badge_y,
+            text=f"Yaw {yaw_deg:.0f}°  ·  Pitch {pitch_deg:.0f}°  ·  FOV {fov_deg:.0f}°",
+            fill=M3["on_surface"],
+            font=FONTS["mono_sm"],
+            anchor=tk.CENTER,
+        )
 
     def _draw_llm_preview_issue(self, canvas: tk.Canvas, width: int, height: int) -> None:
         issue = self._llm_preview_issue.strip()
@@ -1687,12 +1851,12 @@ class OSVAgentEditApp:
         if hasattr(self, "_reframe_scales"):
             for sc in self._reframe_scales:
                 sc.configure(state=tk.DISABLED if busy else tk.NORMAL)
-        if hasattr(self, "_reframe_stab_cb"):
+        if hasattr(self, "_reframe_stab_cb") and self._reframe_stab_cb is not None:
             self._reframe_stab_cb.configure(state="disabled" if busy else "readonly")
-        if hasattr(self, "_reframe_kf_add_btn"):
-            self._reframe_kf_add_btn.set_enabled(not busy)
-        if hasattr(self, "_reframe_kf_rm_btn"):
-            self._reframe_kf_rm_btn.set_enabled(not busy)
+        if hasattr(self, "_prev_reframe_btn"):
+            self._prev_reframe_btn.set_enabled(not busy)
+        if hasattr(self, "_next_reframe_btn"):
+            self._next_reframe_btn.set_enabled(not busy)
         if hasattr(self, "_reframe_busy_overlay"):
             if busy:
                 self._reframe_busy_overlay.place(relx=0.0, rely=0.0, relwidth=1.0, relheight=1.0)
@@ -4450,18 +4614,69 @@ class OSVAgentEditApp:
             self._draw_timeline()
             self._schedule_render(immediate=True)
 
+    def _on_group_stab_changed(self) -> None:
+        if self._analyzing_sources or self._llm_edl_running or self._storyline_running or self._reframe_running:
+            return
+        if not (0 <= self.selected_edl_idx < len(self.project.edls)):
+            return
+        doc = self.project.edls[self.selected_edl_idx]
+        stab = str(self.stab_var.get())
+        for seg in doc.segments:
+            seg.stab = stab
+            if isinstance(seg.raw, dict):
+                seg.raw["stab"] = stab
+        self._schedule_render(immediate=True)
+        self._draw_timeline()
+        self._save_project_quietly()
+
+    def _snap_prev_reframe(self) -> None:
+        cur = self._current_segment()
+        if not cur or self._analyzing_sources or self._reframe_running:
+            return
+        _doc, seg = cur
+        if not seg.keyframes:
+            return
+        local_sec = self._current_local_sec()
+        eps = 0.05
+        candidates = [kf for kf in seg.keyframes if kf.t_sec < local_sec - eps]
+        if not candidates:
+            return
+        target_kf = max(candidates, key=lambda k: k.t_sec)
+        hit = self.project.segment_at(self.playhead_sec)
+        if not hit:
+            return
+        _gidx, edl_idx, sec_idx, _src_sec, _d, _s = hit
+        self._set_playhead(self.project.start_time_for(edl_idx, sec_idx) + target_kf.t_sec)
+
+    def _snap_next_reframe(self) -> None:
+        cur = self._current_segment()
+        if not cur or self._analyzing_sources or self._reframe_running:
+            return
+        _doc, seg = cur
+        if not seg.keyframes:
+            return
+        local_sec = self._current_local_sec()
+        eps = 0.05
+        candidates = [kf for kf in seg.keyframes if kf.t_sec > local_sec + eps]
+        if not candidates:
+            return
+        target_kf = min(candidates, key=lambda k: k.t_sec)
+        hit = self.project.segment_at(self.playhead_sec)
+        if not hit:
+            return
+        _gidx, edl_idx, sec_idx, _src_sec, _d, _s = hit
+        self._set_playhead(self.project.start_time_for(edl_idx, sec_idx) + target_kf.t_sec)
+
     def _on_reframe_changed(self) -> None:
         cur = self._current_segment()
         if not cur or self._analyzing_sources or self._llm_edl_running or self._storyline_running or self._reframe_running:
             return
         doc, seg = cur
         yaw, pitch, fov = float(self.yaw_var.get()), float(self.pitch_var.get()), float(self.fov_var.get())
-        seg.stab = str(self.stab_var.get())
-        if seg.keyframes:
-            seg.set_keyframe(self._current_local_sec(), yaw, pitch, fov, roll=seg.roll)
-        else:
-            seg.yaw, seg.pitch, seg.fov = yaw, pitch, fov
+        seg.set_keyframe(self._current_local_sec(), yaw, pitch, fov, roll=seg.roll)
         self._refresh_kf_ui(doc, seg)
+        if hasattr(self, "_reframe_readout_var"):
+            self._reframe_readout_var.set(f"Yaw {yaw:.0f}°  ·  Pitch {pitch:.0f}°  ·  FOV {fov:.0f}°")
         self._draw_timeline()
         self._schedule_render(immediate=False)
 

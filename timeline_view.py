@@ -110,6 +110,8 @@ class DualTrackTimeline(tk.Frame):
         on_remove_edl: Callable[[int], None] | None = None,
         get_dll_path: Callable[[], str | None] | None = None,
         show_edl_view: bool = False,
+        stab_var: tk.StringVar | None = None,
+        on_stab_changed: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(parent, bg=M3["surface"])
         self._get_project = get_project
@@ -123,6 +125,9 @@ class DualTrackTimeline(tk.Frame):
         self._on_remove_edl = on_remove_edl
         self._get_dll_path = get_dll_path
         self._show_edl_view = show_edl_view
+        self._stab_var = stab_var
+        self._on_stab_changed = on_stab_changed
+        self._stab_cb: ttk.Combobox | None = None
 
         self._blocked = False
         self._reframing_group_id: str | None = None
@@ -243,6 +248,27 @@ class DualTrackTimeline(tk.Frame):
                 fg=M3["on_surface_dim"],
                 font=("Segoe UI", 7, "bold"),
             ).pack(side=tk.LEFT)
+            if self._stab_var is not None:
+                stab_box = tk.Frame(bot_hdr, bg=M3["surface_low"])
+                stab_box.pack(side=tk.LEFT, padx=(14, 0))
+                tk.Label(
+                    stab_box,
+                    text="STAB:",
+                    bg=M3["surface_low"],
+                    fg=M3["on_surface_dim"],
+                    font=("Segoe UI", 7, "bold"),
+                ).pack(side=tk.LEFT, padx=(0, 4))
+                self._stab_cb = ttk.Combobox(
+                    stab_box,
+                    textvariable=self._stab_var,
+                    values=("off", "horizon", "full", "smooth", "smooth-horizon"),
+                    width=13,
+                    state="readonly",
+                    style="M3.TCombobox",
+                )
+                self._stab_cb.pack(side=tk.LEFT)
+                if self._on_stab_changed is not None:
+                    self._stab_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_stab_changed())
             self._bot_hint_var = tk.StringVar(value="Click a group above to view its EDL sections")
             tk.Label(
                 bot_hdr,
