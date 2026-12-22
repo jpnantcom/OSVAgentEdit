@@ -32,6 +32,8 @@ BOT_CARD_HEIGHT = 158
 SEC_THUMB_SIZE = (96, 54)
 SEC_THUMB_GAP = 6
 SEC_ICON_BTN_SIZE = 20
+EXCLUDED_COLLAPSE_THRESHOLD = 4
+EXCLUDED_COLLAPSED_CARD_WIDTH = 168
 
 
 def _compute_section_buckets(segments: list[EDLSegment]) -> list[tuple[int, int, tuple[float, ...]]]:
@@ -124,6 +126,8 @@ class DualTrackTimeline(tk.Frame):
         # Bottom track geometry, icon toggle hitbox & async section thumbnail cache
         self._bot_boxes: list[tuple[float, float, int, float, float]] = []  # (x0, x1, sec_idx, start_in_edl, end_in_edl)
         self._toggle_btns: list[tuple[float, float, float, float, int]] = []  # (bx0, by0, bx1, by1, sec_idx)
+        self._expand_btns: list[tuple[float, float, float, float, tuple[str, tuple[str, ...]]]] = []
+        self._expanded_excluded_runs: set[tuple[str, tuple[str, ...]]] = set()
         self._bot_px_per_sec = EDL_PIXELS_PER_SECOND
         self._sec_thumb_cache: dict[tuple, ImageTk.PhotoImage] = {}
         self._sec_thumb_pending: set[tuple] = set()
@@ -626,6 +630,7 @@ class DualTrackTimeline(tk.Frame):
         c.delete("all")
         self._bot_boxes.clear()
         self._toggle_btns.clear()
+        self._expand_btns.clear()
         w, h = max(1, c.winfo_width()), max(1, c.winfo_height())
 
         proj = self._get_project()
@@ -689,8 +694,44 @@ class DualTrackTimeline(tk.Frame):
             )
             return
 
+        doc_key = str(raw_doc.get("group_id") or doc.edl_id or doc.name or self._selected_edl_idx)
         buckets = _compute_section_buckets(doc.segments)
-        total_cards_w = sum(bw for _, bw, _ in buckets) + max(0, len(buckets) - 1) * BOT_CARD_GAP
+
+        # Build display items, collapsing contiguous runs of >= EXCLUDED_COLLAPSE_THRESHOLD excluded sections
+        display_items: list[tuple[str, list[int], tuple[str, tuple[str, ...]] | None]] = []
+        idx_i = 0
+        n_segs = len(doc.segments)
+        while idx_i < n_segs:
+            if isinstance(doc.segments[idx_i].raw, dict) and doc.segments[idx_i].raw.get("included") is False:
+                run_end = idx_i + 1
+                while (
+                    run_end < n_segs
+                    and isinstance(doc.segments[run_end].raw, dict)
+                    and doc.segments[run_end].raw.get("included") is False
+                ):
+                    run_end += 1
+                run_len = run_end - idx_i
+                if run_len >= EXCLUDED_COLLAPSE_THRESHOLD:
+                    run_sig = tuple(doc.segments[k].id for k in range(idx_i, run_end))
+                    run_key = (doc_key, run_sig)
+                    if run_key not in self._expanded_excluded_runs:
+                        display_items.append(("collapsed", list(range(idx_i, run_end)), run_key))
+                        idx_i = run_end
+                        continue
+                for k in range(idx_i, run_end):
+                    display_items.append(("section", [k], None))
+                idx_i = run_end
+            else:
+                display_items.append(("section", [idx_i], None))
+                idx_i += 1
+
+        total_cards_w = (
+            sum(
+                EXCLUDED_COLLAPSED_CARD_WIDTH if kind == "collapsed" else buckets[idxs[0]][1]
+                for kind, idxs, _rk in display_items
+            )
+            + max(0, len(display_items) - 1) * BOT_CARD_GAP
+        )
         content_w = max(w, PAD_X * 2 + total_cards_w)
         y0 = 8
         y1 = max(y0 + BOT_CARD_HEIGHT, h - 10)
@@ -700,12 +741,74 @@ class DualTrackTimeline(tk.Frame):
         palette = TIMELINE_PALETTES[self._selected_edl_idx % len(TIMELINE_PALETTES)]
         cursor_sec = 0.0
         cursor_x = float(PAD_X)
-        missing_thumbs: list[tuple[tuple, str, float, bool, float, float, float, float]] = []
+        missing_thumbs: list[tuple[tuple, str, float, bool, float, float, float, float, int, int]] = []
         edl_offset = self._edl_global_offset(self._selected_edl_idx)
         local_ph = self._playhead_sec - edl_offset
         playhead_x: float | None = None
 
-        for sec_idx, seg in enumerate(doc.segments):
+        for kind, idxs, run_key in display_items:
+            if kind == "collapsed" and run_key is not None:
+                run_start_idx = idxs[0]
+                run_dur = sum(doc.segments[k].duration_sec for k in idxs)
+                start_in_edl = cursor_sec
+                end_in_edl = cursor_sec + run_dur
+                cursor_sec = end_in_edl
+
+                x0 = cursor_x
+                draw_x1 = x0 + EXCLUDED_COLLAPSED_CARD_WIDTH
+                cursor_x = draw_x1 + BOT_CARD_GAP
+                self._bot_boxes.append((x0, draw_x1, run_start_idx, start_in_edl, end_in_edl))
+
+                if playhead_x is None and (
+                    (start_in_edl <= local_ph <= end_in_edl)
+                    or (run_start_idx == 0 and 0.0 <= local_ph < start_in_edl)
+                ):
+                    frac = (local_ph - start_in_edl) / max(1e-6, run_dur) if run_dur > 0 else 0.0
+                    playhead_x = x0 + max(0.0, min(1.0, frac)) * (draw_x1 - x0)
+
+                has_sel = self._selected_sec_idx in idxs
+                c.create_rectangle(
+                    x0 + 1, y0 + 2, draw_x1, y1 - 2,
+                    fill=M3["surface_container"],
+                    outline=M3["primary"] if has_sel else M3["outline_variant"],
+                    width=2 if has_sel else 1,
+                    dash=() if has_sel else (3, 2),
+                )
+                cx = (x0 + draw_x1) / 2.0
+                cy = (y0 + y1) / 2.0
+                c.create_text(
+                    cx, cy - 22,
+                    text=f"{len(idxs)} Excluded",
+                    anchor=tk.CENTER,
+                    fill=M3["on_surface_muted"],
+                    font=FONTS["title_sm"],
+                )
+                c.create_text(
+                    cx, cy - 4,
+                    text=f"{run_dur:.1f}s skipped",
+                    anchor=tk.CENTER,
+                    fill=M3["on_surface_dim"],
+                    font=FONTS["caption"],
+                )
+                btn_w = 88
+                btn_h = 26
+                bx0 = cx - btn_w / 2.0
+                bx1 = cx + btn_w / 2.0
+                by0 = cy + 12
+                by1 = by0 + btn_h
+                c.create_rectangle(bx0, by0, bx1, by1, fill=M3["surface_high"], outline=M3["outline"], width=1)
+                c.create_text(
+                    cx, (by0 + by1) / 2.0,
+                    text="Expand",
+                    anchor=tk.CENTER,
+                    fill=M3["primary"],
+                    font=FONTS["label"],
+                )
+                self._expand_btns.append((bx0, by0, bx1, by1, run_key))
+                continue
+
+            sec_idx = idxs[0]
+            seg = doc.segments[sec_idx]
             dur = seg.duration_sec
             start_in_edl = cursor_sec
             end_in_edl = cursor_sec + dur
@@ -787,14 +890,21 @@ class DualTrackTimeline(tk.Frame):
                 c.create_image((bx0 + bx1) / 2.0, (by0 + by1) / 2.0, image=photo)
                 self._toggle_btns.append((bx0, by0, bx1, by1, sec_idx))
 
-            # Thumbnail strip: wide (0%, 50%, 90%), mid (0%, 90%), short (50%)
-            tw, th = SEC_THUMB_SIZE
+            # Thumbnail strip: fill full card inner width (all 3 bucket sizes)
+            thumb_pad = 6
+            thumb_gap = 4
+            n_thumbs = max(1, len(sample_ratios))
+            strip_w = max(24.0, (draw_x1 - x0) - thumb_pad * 2)
+            base_tw = max(24, int((strip_w - max(0, n_thumbs - 1) * thumb_gap) // n_thumbs))
+            th = SEC_THUMB_SIZE[1]
             ty0 = y0 + 28
-            total_tw = len(sample_ratios) * tw + max(0, len(sample_ratios) - 1) * SEC_THUMB_GAP
-            tx_start = x0 + max(8.0, (card_w - total_tw) / 2.0)
+            tx = x0 + thumb_pad
             is_360 = bool(seg.is_360 or (seg.source_path and Path(seg.source_path).suffix.lower() == ".osv"))
             for t_idx, ratio in enumerate(sample_ratios):
-                tx = tx_start + t_idx * (tw + SEC_THUMB_GAP)
+                if t_idx == n_thumbs - 1:
+                    tw = max(24, int(round((draw_x1 - thumb_pad) - tx)))
+                else:
+                    tw = base_tw
                 local_t = max(0.0, min(dur, dur * ratio))
                 src_sec = float(seg.in_sec) + local_t
                 if is_360:
@@ -802,7 +912,7 @@ class DualTrackTimeline(tk.Frame):
                 else:
                     yaw = pitch = roll = fov = 0.0
                 src_path = str(seg.source_path or "")
-                key = (src_path, round(src_sec, 1), is_360, round(yaw, 0), round(pitch, 0), round(fov, 0))
+                key = (src_path, round(src_sec, 1), is_360, round(yaw, 0), round(pitch, 0), round(fov, 0), tw, th)
                 cached = self._sec_thumb_cache.get(key)
                 if cached is not None:
                     c.create_image(tx, ty0, image=cached, anchor=tk.NW)
@@ -810,9 +920,10 @@ class DualTrackTimeline(tk.Frame):
                     c.create_rectangle(tx, ty0, tx + tw, ty0 + th, fill=M3["surface_low"], outline=M3["outline_variant"], width=1)
                     if src_path and key not in self._sec_thumb_pending:
                         self._sec_thumb_pending.add(key)
-                        missing_thumbs.append((key, src_path, src_sec, is_360, yaw, pitch, roll, fov))
+                        missing_thumbs.append((key, src_path, src_sec, is_360, yaw, pitch, roll, fov, tw, th))
+                tx += tw + thumb_gap
 
-            # Text area below thumbnails: full-width dialog + full-width wrapped reason (no truncation)
+            # Text area below thumbnails: full-width dialog; dropped reason ONLY when selected, in a bottom-aligned box
             text_y = ty0 + th + 6
             if is_reframing:
                 c.create_text(
@@ -825,7 +936,7 @@ class DualTrackTimeline(tk.Frame):
             else:
                 dialog_text = str(seg.transcript_cue or "").strip()
                 if dialog_text:
-                    tid = c.create_text(
+                    c.create_text(
                         x0 + 8, text_y,
                         text=dialog_text,
                         anchor=tk.NW,
@@ -833,20 +944,28 @@ class DualTrackTimeline(tk.Frame):
                         font=("Segoe UI", 7),
                         width=max(24, int(card_inner_w)),
                     )
-                    bb = c.bbox(tid)
-                    if bb is not None:
-                        text_y = bb[3] + 3
-                if is_excluded:
+                if is_excluded and is_sel:
                     drop_reason = str((seg.raw or {}).get("judge_reason") or seg.note or "").strip().replace("\n", " ")
                     drop_lbl = f"DROPPED: {drop_reason}" if drop_reason else "DROPPED"
-                    c.create_text(
-                        x0 + 8, text_y,
+                    has_kfs = bool(seg.keyframes and dur > 0)
+                    box_bottom = (y1 - 16) if has_kfs else (y1 - 6)
+                    drop_tid = c.create_text(
+                        x0 + 10, box_bottom - 3,
                         text=drop_lbl,
-                        anchor=tk.NW,
+                        anchor=tk.SW,
                         fill=M3["warning"],
                         font=("Segoe UI", 7),
-                        width=max(24, int(card_inner_w)),
+                        width=max(24, int(draw_x1 - x0 - 20)),
                     )
+                    bb = c.bbox(drop_tid)
+                    if bb is not None:
+                        box_id = c.create_rectangle(
+                            x0 + 6, bb[1] - 3, draw_x1 - 6, bb[3] + 3,
+                            fill=M3["warning_container"],
+                            outline=M3["warning"],
+                            width=1,
+                        )
+                        c.tag_lower(box_id, drop_tid)
 
             if not is_reframing and seg.keyframes and dur > 0:
                 ky = y1 - 8
@@ -883,6 +1002,12 @@ class DualTrackTimeline(tk.Frame):
                 return sec_idx
         return None
 
+    def _hit_expand_btn(self, x: float, y: float) -> tuple[str, tuple[str, ...]] | None:
+        for bx0, by0, bx1, by1, run_key in self._expand_btns:
+            if bx0 <= x <= bx1 and by0 <= y <= by1:
+                return run_key
+        return None
+
     def _is_sec_reframing(self, doc: EDLDocument, sec_idx: int) -> bool:
         if self._reframing_segment_id is None or not (0 <= sec_idx < len(doc.segments)):
             return False
@@ -907,7 +1032,7 @@ class DualTrackTimeline(tk.Frame):
             return
         px = self._bot_canvas.canvasx(event.x)
         py = self._bot_canvas.canvasy(event.y)
-        if self._hit_toggle_btn(px, py) is not None:
+        if self._hit_toggle_btn(px, py) is not None or self._hit_expand_btn(px, py) is not None:
             self._bot_canvas.configure(cursor="hand2")
         else:
             self._bot_canvas.configure(cursor="arrow")
@@ -922,6 +1047,11 @@ class DualTrackTimeline(tk.Frame):
         is_reframe_busy = self._reframing_group_id is not None or self._reframing_segment_id is not None
         pointer_x = self._bot_canvas.canvasx(event.x)
         pointer_y = self._bot_canvas.canvasy(event.y)
+        expand_key = self._hit_expand_btn(pointer_x, pointer_y)
+        if expand_key is not None:
+            self._expanded_excluded_runs.add(expand_key)
+            self._draw_bottom()
+            return
         toggle_sec_idx = self._hit_toggle_btn(pointer_x, pointer_y)
         if toggle_sec_idx is not None:
             if not is_reframe_busy and self._on_toggle_section_included is not None:
@@ -984,14 +1114,30 @@ class DualTrackTimeline(tk.Frame):
     def _load_section_thumbs_bg(
         self,
         gen: int,
-        requests: list[tuple[tuple, str, float, bool, float, float, float, float]],
+        requests: list[tuple[tuple, str, float, bool, float, float, float, float, int, int]],
         dll_path: str | None,
     ) -> None:
         from osvpy import OsvClip, OsvVideoClip
 
-        by_src: dict[str, list[tuple[tuple, float, bool, float, float, float, float]]] = {}
-        for key, src_path, src_sec, is_360, yaw, pitch, roll, fov in requests:
-            by_src.setdefault(src_path, []).append((key, src_sec, is_360, yaw, pitch, roll, fov))
+        def _cover_crop(img: Image.Image, target_w: int, target_h: int) -> Image.Image:
+            rgb = img.convert("RGB")
+            src_w, src_h = rgb.size
+            if src_w == target_w and src_h == target_h:
+                return rgb
+            if src_w <= 0 or src_h <= 0:
+                return rgb.resize((target_w, target_h), Image.Resampling.BILINEAR)
+            scale = max(target_w / src_w, target_h / src_h)
+            scaled_w = max(target_w, int(round(src_w * scale)))
+            scaled_h = max(target_h, int(round(src_h * scale)))
+            if (scaled_w, scaled_h) != (src_w, src_h):
+                rgb = rgb.resize((scaled_w, scaled_h), Image.Resampling.BILINEAR)
+            left = max(0, (scaled_w - target_w) // 2)
+            top = max(0, (scaled_h - target_h) // 2)
+            return rgb.crop((left, top, left + target_w, top + target_h))
+
+        by_src: dict[str, list[tuple[tuple, float, bool, float, float, float, float, int, int]]] = {}
+        for key, src_path, src_sec, is_360, yaw, pitch, roll, fov, tw, th in requests:
+            by_src.setdefault(src_path, []).append((key, src_sec, is_360, yaw, pitch, roll, fov, tw, th))
 
         for src_path, items in by_src.items():
             if gen != self._sec_thumb_gen:
@@ -1009,34 +1155,38 @@ class DualTrackTimeline(tk.Frame):
                     clip_obj = OsvClip(str(p), stab="smooth-horizon", dll_path=Path(dll_path) if dll_path else None)
                     fps = float(clip_obj.info.fps or 25.0)
                     frame_count = int(clip_obj.info.frame_count or 1)
-                    for key, src_sec, _is360, yaw, pitch, roll, fov in items:
+                    for key, src_sec, _is360, yaw, pitch, roll, fov, tw, th in items:
                         if gen != self._sec_thumb_gen:
                             return
+                        render_h = max(th, int(round(tw * 9 / 16)))
                         fidx = max(0, min(frame_count - 1, int(round(max(0.0, src_sec) * fps))))
-                        img = clip_obj.render_image(
+                        raw_img = clip_obj.render_image(
                             fidx,
-                            width=SEC_THUMB_SIZE[0],
-                            height=SEC_THUMB_SIZE[1],
+                            width=tw,
+                            height=render_h,
                             yaw=yaw,
                             pitch=pitch,
                             roll=roll,
                             fov=fov,
-                        ).convert("RGB")
+                        )
+                        img = _cover_crop(raw_img, tw, th)
                         self.after(0, lambda g=gen, k=key, im=img: self._on_sec_thumb_ready(g, k, im))
                 else:
                     media = proxy if (proxy is not None and proxy.is_file()) else p
                     clip_obj = OsvVideoClip(str(media), dll_path=Path(dll_path) if dll_path else None)
                     fps = float(clip_obj.info.fps or 25.0)
                     frame_count = int(clip_obj.info.frame_count or 1)
-                    for key, src_sec, _is360, _yaw, _pitch, _roll, _fov in items:
+                    for key, src_sec, _is360, _yaw, _pitch, _roll, _fov, tw, th in items:
                         if gen != self._sec_thumb_gen:
                             return
+                        render_h = max(th, int(round(tw * 9 / 16)))
                         fidx = max(0, min(frame_count - 1, int(round(max(0.0, src_sec) * fps))))
-                        img = clip_obj.read_image(
+                        raw_img = clip_obj.read_image(
                             fidx,
-                            width=SEC_THUMB_SIZE[0],
-                            height=SEC_THUMB_SIZE[1],
-                        ).convert("RGB")
+                            width=tw,
+                            height=render_h,
+                        )
+                        img = _cover_crop(raw_img, tw, th)
                         self.after(0, lambda g=gen, k=key, im=img: self._on_sec_thumb_ready(g, k, im))
             except Exception as exc:
                 print(f"[TimelineThumb] Failed loading {p.name}: {exc}")
