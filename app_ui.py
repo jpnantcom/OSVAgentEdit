@@ -254,6 +254,7 @@ class OSVAgentEditApp:
         self._storyline_story_groups: list[dict[str, Any]] = []
         self._storyline_overall_narrative: str = ""
         self._collapsed_story_groups: set[str] = set()
+        self._collapsed_clip_groups: set[str] = set()
         self._storyline_display_items: list[dict[str, Any]] = []
         self._storyline_overall_running = False
         self._pending_group_edl_queue: list[str] = []
@@ -652,6 +653,11 @@ class OSVAgentEditApp:
             str(sg.get("story_id") or "")
             for sg in self._storyline_story_groups
             if isinstance(sg, dict) and sg.get("excluded") and sg.get("story_id")
+        }
+        self._collapsed_clip_groups = {
+            str(g.get("group_id") or "")
+            for g in self._storyline_groups_data
+            if isinstance(g, dict) and g.get("excluded") and g.get("group_id")
         }
         self._pending_group_edl_queue.clear()
         self._set_blocked(False)
@@ -1698,7 +1704,16 @@ class OSVAgentEditApp:
             members = [group_by_id[gid] for gid in member_ids]
             items.append({"kind": "story_header", "story": sg, "group_ids": member_ids, "members": members})
             if story_id not in self._collapsed_story_groups:
-                for grp in members:
+                for m_idx, grp in enumerate(members):
+                    if m_idx > 0 and not sg.get("excluded"):
+                        items.append(
+                            {
+                                "kind": "split_bar",
+                                "story_id": story_id,
+                                "before_group_id": str(grp.get("group_id") or ""),
+                                "indented": True,
+                            }
+                        )
                     items.append({"kind": "time_group", "group": grp, "story_id": story_id, "indented": True})
         for grp in groups:
             gid = str(grp.get("group_id") or "")
@@ -1707,6 +1722,8 @@ class OSVAgentEditApp:
         return items
 
     def _storyline_display_item_height_estimate(self, item: dict[str, Any], width: int) -> float:
+        if item.get("kind") == "split_bar":
+            return 24.0
         if item.get("kind") == "story_header":
             sg = item["story"]
             story_id = str(sg.get("story_id") or "")
@@ -1731,6 +1748,14 @@ class OSVAgentEditApp:
     def _storyline_group_height_estimate(self, group: dict[str, Any], width: int) -> float:
         card_width = max(240, width - 20)
         text_width = max(120, card_width - 16)
+        gid = str(group.get("group_id") or "")
+        is_excluded = bool(group.get("excluded"))
+        if gid in self._collapsed_clip_groups:
+            h = 40.0
+            if is_excluded and str(group.get("exclude_reason") or "").strip():
+                reason_text = f"Removed: {str(group.get('exclude_reason')).strip()}"
+                h += len(self._wrap_storyline_text(reason_text, self._storyline_body_font, text_width, 3)) * 14 + 6
+            return h
         height = 12 + 32 + 22
         story = str(group.get("storyline") or "").strip()
         if story:
@@ -1857,6 +1882,8 @@ class OSVAgentEditApp:
                     item = self._storyline_display_items[index]
                     if item.get("kind") == "story_header":
                         frame = self._build_story_group_header_card(item, width)
+                    elif item.get("kind") == "split_bar":
+                        frame = self._build_story_split_bar(item, width)
                     else:
                         frame = self._build_storyline_group_card(
                             item["group"],
@@ -1903,6 +1930,121 @@ class OSVAgentEditApp:
         if self._storyline_groups_visible:
             self._render_storyline_groups(self._storyline_groups_data)
 
+    def _toggle_clip_group(self, group_id: str) -> None:
+        if not group_id:
+            return
+        if group_id in self._collapsed_clip_groups:
+            self._collapsed_clip_groups.remove(group_id)
+        else:
+            self._collapsed_clip_groups.add(group_id)
+        if self._storyline_groups_visible:
+            self._render_storyline_groups(self._storyline_groups_data)
+
+    def _build_story_split_bar(self, item: dict[str, Any], width: int) -> tk.Frame:
+        story_id = str(item.get("story_id") or "")
+        before_gid = str(item.get("before_group_id") or "")
+        outer = tk.Frame(self._groups_canvas, bg=M3["surface"])
+        gutter = tk.Frame(outer, bg=M3["primary"], width=2)
+        gutter.pack(side=tk.LEFT, fill=tk.Y, padx=(8, 6))
+        bar = tk.Frame(outer, bg=M3["surface"], cursor="hand2", height=22)
+        bar.pack(side=tk.LEFT, fill=tk.X, expand=True, pady=1)
+        bar.pack_propagate(False)
+
+        left_line = tk.Frame(bar, bg=M3["outline_variant"], height=1)
+        left_line.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(2, 6))
+        btn_lbl = tk.Label(
+            bar,
+            text="\u2702 Split chapter",
+            bg=M3["surface"],
+            fg=M3["on_surface_muted"],
+            font=("Segoe UI", 8),
+            cursor="hand2",
+            padx=6,
+        )
+        btn_lbl.pack(side=tk.LEFT)
+        right_line = tk.Frame(bar, bg=M3["outline_variant"], height=1)
+        right_line.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(6, 2))
+
+        def _on_enter(_e: Any) -> None:
+            btn_lbl.configure(fg=M3["primary"], bg=M3["surface_container"])
+            bar.configure(bg=M3["surface_container"])
+            left_line.configure(bg=M3["primary"])
+            right_line.configure(bg=M3["primary"])
+
+        def _on_leave(_e: Any) -> None:
+            btn_lbl.configure(fg=M3["on_surface_muted"], bg=M3["surface"])
+            bar.configure(bg=M3["surface"])
+            left_line.configure(bg=M3["outline_variant"])
+            right_line.configure(bg=M3["outline_variant"])
+
+        def _on_click(_e: Any) -> None:
+            self._split_story_group_before(story_id, before_gid)
+
+        for widget in (bar, btn_lbl, left_line, right_line):
+            widget.bind("<Enter>", _on_enter)
+            widget.bind("<Leave>", _on_leave)
+            widget.bind("<Button-1>", _on_click)
+        return outer
+
+    def _split_story_group_before(self, story_id: str, before_group_id: str) -> None:
+        idx = next(
+            (i for i, s in enumerate(self._storyline_story_groups) if str(s.get("story_id") or "") == story_id),
+            None,
+        )
+        if idx is None:
+            return
+        sg = self._storyline_story_groups[idx]
+        group_ids = [str(g).strip() for g in (sg.get("group_ids") or []) if str(g).strip()]
+        if before_group_id not in group_ids:
+            return
+        split_at = group_ids.index(before_group_id)
+        if split_at <= 0 or split_at >= len(group_ids):
+            return
+        first_ids = group_ids[:split_at]
+        second_ids = group_ids[split_at:]
+        group_by_id = {str(g.get("group_id") or ""): g for g in self._storyline_groups_data}
+
+        def _range_for(gids: list[str]) -> str:
+            times = [str((group_by_id.get(gid) or {}).get("header_time") or "").strip() for gid in gids]
+            dates = [t.split(",", 1)[0].strip() for t in times if t]
+            if not dates:
+                return ""
+            return dates[0] if dates[0] == dates[-1] else f"{dates[0]} - {dates[-1]}"
+
+        sg["group_ids"] = first_ids
+        first_range = _range_for(first_ids)
+        if first_range:
+            sg["date_range"] = first_range
+
+        base_title = str(sg.get("title") or "Story Chapter").strip()
+        first_second = group_by_id.get(second_ids[0]) or {}
+        second_loc = str(first_second.get("user_location") or first_second.get("location") or "").strip()
+        new_title = second_loc if (second_loc and second_loc != base_title) else f"{base_title} (Part 2)"
+        existing_ids = {str(s.get("story_id") or "") for s in self._storyline_story_groups}
+        new_story_id = f"{story_id}_b"
+        suffix = 2
+        while new_story_id in existing_ids:
+            new_story_id = f"{story_id}_{suffix}"
+            suffix += 1
+        new_sg = {
+            "story_id": new_story_id,
+            "date_range": _range_for(second_ids),
+            "title": new_title,
+            "narrative": "",
+            "group_ids": second_ids,
+        }
+        self._storyline_story_groups.insert(idx + 1, new_sg)
+        plan = dict(self.project.storyline_plan or {})
+        plan["story_groups"] = self._storyline_story_groups
+        self.project.storyline_plan = plan
+        self._save_project_quietly()
+        _debug_log(
+            f"[StoryGroupSplit] story_id={story_id!r} before={before_group_id!r} "
+            f"new_story_id={new_story_id!r} first={first_ids} second={second_ids}"
+        )
+        if self._storyline_groups_visible:
+            self._render_storyline_groups(self._storyline_groups_data)
+
     def _add_story_group_to_timeline(self, story_id: str) -> None:
         if (
             self._analyzing_sources
@@ -1921,7 +2063,16 @@ class OSVAgentEditApp:
             for doc in self.project.edls
             if doc.schema_kind == "storyline_group_edl" and isinstance(doc.raw, dict)
         }
-        unadded = [str(gid).strip() for gid in (sg.get("group_ids") or []) if str(gid).strip() and str(gid).strip() not in existing_gids]
+        excluded_gids = {
+            str(g.get("group_id") or "")
+            for g in self._storyline_groups_data
+            if isinstance(g, dict) and g.get("excluded")
+        }
+        unadded = [
+            str(gid).strip()
+            for gid in (sg.get("group_ids") or [])
+            if str(gid).strip() and str(gid).strip() not in existing_gids and str(gid).strip() not in excluded_gids
+        ]
         if not unadded:
             return
         self._pending_group_edl_queue = unadded[1:]
@@ -2185,71 +2336,35 @@ class OSVAgentEditApp:
             None,
         )
         existing_reason = (
-            str((existing_excluded_sg or {}).get("exclude_reason") or "").strip()
-            or str(grp.get("exclude_reason") or "").strip()
+            str(grp.get("exclude_reason") or "").strip()
+            or str((existing_excluded_sg or {}).get("exclude_reason") or "").strip()
         )
         if excluded:
             reason = existing_reason or "User Removed"
             grp["excluded"] = True
             grp["exclude_reason"] = reason
-            if existing_excluded_sg is not None:
-                existing_excluded_sg["exclude_reason"] = reason
-                ex_story_id = str(existing_excluded_sg.get("story_id") or "").strip()
-            else:
-                updated_story_groups: list[dict[str, Any]] = []
-                for sg in self._storyline_story_groups:
-                    if not isinstance(sg, dict):
-                        continue
-                    if sg.get("excluded"):
-                        updated_story_groups.append(sg)
-                        continue
-                    new_ids = [str(x).strip() for x in (sg.get("group_ids") or []) if str(x).strip() != gid]
-                    if new_ids:
-                        sg["group_ids"] = new_ids
-                        updated_story_groups.append(sg)
-                header_time = str(grp.get("header_time") or "").strip()
-                date_range = header_time.split(",", 1)[0].strip() if header_time else ""
-                title = str(grp.get("user_location") or grp.get("location") or header_time or gid).strip()
-                existing_ids = {str(sg.get("story_id") or "") for sg in updated_story_groups}
-                ex_story_id = f"SX_{gid}"
-                suffix = 1
-                while ex_story_id in existing_ids:
-                    suffix += 1
-                    ex_story_id = f"SX_{gid}_{suffix}"
-                updated_story_groups.append(
-                    {
-                        "story_id": ex_story_id,
-                        "date_range": date_range,
-                        "title": title,
-                        "narrative": "",
-                        "group_ids": [gid],
-                        "excluded": True,
-                        "exclude_reason": reason,
-                    }
-                )
-                order_index = {
-                    str(g.get("group_id") or ""): idx
-                    for idx, g in enumerate(self._storyline_groups_data)
-                }
-                updated_story_groups.sort(
-                    key=lambda sg: min((order_index.get(str(x).strip(), 999999) for x in (sg.get("group_ids") or [])), default=999999)
-                )
-                self._storyline_story_groups = updated_story_groups
-            if ex_story_id:
-                self._collapsed_story_groups.add(ex_story_id)
+            self._collapsed_clip_groups.add(gid)
             plan = dict(self.project.storyline_plan or {})
             plan["time_groups"] = self._storyline_groups_data
-            plan["story_groups"] = self._storyline_story_groups
             self.project.storyline_plan = plan
             self._save_project_quietly()
-            _debug_log(f"[ClipGroupExclude] group_id={gid!r} excluded=True reason={reason!r} story_id={ex_story_id!r}")
+            _debug_log(f"[ClipGroupExclude] group_id={gid!r} excluded=True reason={reason!r} collapsed=True")
             if self._storyline_groups_visible:
                 self._render_storyline_groups(self._storyline_groups_data)
 
     def _build_storyline_group_card(self, group: dict[str, Any], width: int, *, indented: bool = False) -> tk.Frame:
+        group_id = str(group.get("group_id") or "")
+        collapsed = group_id in self._collapsed_clip_groups
+        is_excluded_group = bool(group.get("excluded")) or any(
+            bool(sg.get("excluded")) and group_id in [str(x).strip() for x in (sg.get("group_ids") or [])]
+            for sg in self._storyline_story_groups
+        )
+        exclude_reason = str(group.get("exclude_reason") or "").strip()
+        accent_color = M3["error"] if is_excluded_group else M3["primary"]
+
         if indented:
             outer = tk.Frame(self._groups_canvas, bg=M3["surface"])
-            gutter = tk.Frame(outer, bg=M3["primary"], width=2)
+            gutter = tk.Frame(outer, bg=accent_color, width=2)
             gutter.pack(side=tk.LEFT, fill=tk.Y, padx=(8, 6))
             frame = tk.Frame(
                 outer,
@@ -2273,28 +2388,34 @@ class OSVAgentEditApp:
             )
             card_width = max(240, width - 20)
         header_row = tk.Frame(frame, bg=M3["surface_container"])
-        header_row.pack(fill=tk.X, pady=(0, 4))
+        header_row.pack(fill=tk.X, pady=(0, 0 if collapsed and not (is_excluded_group and exclude_reason) else 4))
 
-        group_id = str(group.get("group_id") or "")
-        is_excluded_group = bool(group.get("excluded")) or any(
-            bool(sg.get("excluded")) and group_id in [str(x).strip() for x in (sg.get("group_ids") or [])]
-            for sg in self._storyline_story_groups
-        )
+        chevron = "▶" if collapsed else "▼"
         model_location = str(group.get("location") or "").strip()
         user_location = str(group.get("user_location") or "").strip()
         display_location = user_location or model_location or "…"
-        heading = f"{group.get('header_time') or 'Unknown Time'}  ·  {display_location}"
+        base_heading = f"{group.get('header_time') or 'Unknown Time'}  ·  {display_location}"
+        if is_excluded_group:
+            heading = f"{chevron}  Excluded · {base_heading}"
+            heading_fg = M3["error"]
+        else:
+            heading = f"{chevron}  {base_heading}"
+            heading_fg = M3["primary"]
         heading_pad = 135 if is_excluded_group else 195
         heading_lines = self._wrap_storyline_text(heading, self._storyline_header_font, max(90, card_width - heading_pad), 1)
-        tk.Label(
+        heading_lbl = tk.Label(
             header_row,
             text=heading_lines[0],
             bg=M3["surface_container"],
-            fg=M3["primary"],
+            fg=heading_fg,
             font=FONTS["body_bold"],
             anchor=tk.W,
             height=1,
-        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+            cursor="hand2",
+        )
+        heading_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        heading_lbl.bind("<Button-1>", lambda _e, gid=group_id: self._toggle_clip_group(gid))
+
         already_added = any(
             doc.schema_kind == "storyline_group_edl"
             and isinstance(doc.raw, dict)
@@ -2336,10 +2457,29 @@ class OSVAgentEditApp:
             exclude_button.set_enabled(bool(group_id) and not busy)
         _debug_log(
             f"[GroupCard] group_id={group_id!r} already_added={already_added} adding={adding} "
-            f"busy={busy} (analyzing={self._analyzing_sources} llm_edl={self._llm_edl_running} "
-            f"storyline={self._storyline_running} groups={self._storyline_groups_running} "
-            f"build_group_edls={self._build_group_edls_running}) enabled={btn_enabled}"
+            f"busy={busy} collapsed={collapsed} excluded={is_excluded_group} enabled={btn_enabled}"
         )
+
+        if is_excluded_group and exclude_reason:
+            reason_text = f"Removed: {exclude_reason}"
+            reason_lines = self._wrap_storyline_text(reason_text, self._storyline_body_font, max(120, card_width - 16), 3)
+            reason_lbl = tk.Label(
+                frame,
+                text="\n".join(reason_lines),
+                bg=M3["surface_container"],
+                fg=M3["on_surface_muted"],
+                font=("Segoe UI", 8, "italic"),
+                anchor=tk.W,
+                justify=tk.LEFT,
+                height=len(reason_lines),
+                wraplength=max(120, card_width - 16),
+                cursor="hand2",
+            )
+            reason_lbl.pack(fill=tk.X, pady=(2, 0 if collapsed else 4))
+            reason_lbl.bind("<Button-1>", lambda _e, gid=group_id: self._toggle_clip_group(gid))
+
+        if collapsed:
+            return outer if outer is not None else frame
 
         loc_row = tk.Frame(frame, bg=M3["surface_container"])
         loc_row.pack(fill=tk.X, pady=(0, 4))
