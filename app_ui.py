@@ -454,6 +454,28 @@ class OSVAgentEditApp:
         self._groups_progress_label.pack(fill=tk.X, pady=(0, 6))
         groups_host = tk.Frame(self._sb_groups, bg=M3["surface_low"])
         groups_host.pack(fill=tk.BOTH, expand=True)
+        self._groups_host = groups_host
+        self._groups_busy_frame = tk.Frame(self._sb_groups, bg=M3["surface_low"], padx=20, pady=24)
+        busy_inner = tk.Frame(self._groups_busy_frame, bg=M3["surface_low"])
+        busy_inner.place(relx=0.5, rely=0.45, anchor=tk.CENTER)
+        tk.Label(
+            busy_inner,
+            text="Regrouping Stories…",
+            bg=M3["surface_low"],
+            fg=M3["primary"],
+            font=FONTS["title_sm"],
+            anchor=tk.CENTER,
+        ).pack(pady=(0, 8))
+        self._groups_busy_label = tk.Label(
+            busy_inner,
+            textvariable=self._groups_progress_var,
+            bg=M3["surface_low"],
+            fg=M3["on_surface_muted"],
+            font=FONTS["body"],
+            justify=tk.CENTER,
+            wraplength=280,
+        )
+        self._groups_busy_label.pack()
         self._groups_canvas = tk.Canvas(groups_host, bg=M3["surface_low"], highlightthickness=0, bd=0)
         self._groups_scrollbar = ttk.Scrollbar(
             groups_host,
@@ -564,8 +586,15 @@ class OSVAgentEditApp:
 
         playback_bar = tk.Frame(self._preview_pane, bg=M3["surface"], pady=4)
         playback_bar.pack(fill=tk.X)
+        playback_bar.columnconfigure(0, weight=1, uniform="playback_bar_sides")
+        playback_bar.columnconfigure(1, weight=0)
+        playback_bar.columnconfigure(2, weight=1, uniform="playback_bar_sides")
+        reframe_btns = tk.Frame(playback_bar, bg=M3["surface"])
+        reframe_btns.grid(row=0, column=0, sticky="w")
+        self._rerun_reframe_btn = MaterialButton(reframe_btns, text="⟳ Reframe", variant="tonal", height=30, padx=12, radius=8, bg=M3["surface"], command=self._rerun_group_reframe_clicked)
+        self._rerun_reframe_selected_btn = MaterialButton(reframe_btns, text="⟳ Reframe Selected", variant="tonal", height=30, padx=12, radius=8, bg=M3["surface"], command=self._rerun_reframe_selected_clicked)
         playback_btns = tk.Frame(playback_bar, bg=M3["surface"])
-        playback_btns.pack(side=tk.LEFT)
+        playback_btns.grid(row=0, column=1)
         self._prev_btn = MaterialButton(playback_btns, text="⏮ Prev", variant="tonal", height=30, padx=12, radius=8, bg=M3["surface"], command=self._playback_prev)
         self._prev_btn.pack(side=tk.LEFT, padx=(0, 6))
         self._play_pause_btn = MaterialButton(playback_btns, text="▶ Play", variant="filled", height=30, padx=16, radius=8, bg=M3["surface"], command=self._toggle_playback)
@@ -573,7 +602,7 @@ class OSVAgentEditApp:
         self._next_btn = MaterialButton(playback_btns, text="Next ⏭", variant="tonal", height=30, padx=12, radius=8, bg=M3["surface"], command=self._playback_next)
         self._next_btn.pack(side=tk.LEFT)
         self._playback_status_var = tk.StringVar(value="")
-        tk.Label(playback_bar, textvariable=self._playback_status_var, bg=M3["surface"], fg=M3["on_surface_muted"], font=FONTS["mono_sm"]).pack(side=tk.RIGHT)
+        tk.Label(playback_bar, textvariable=self._playback_status_var, bg=M3["surface"], fg=M3["on_surface_muted"], font=FONTS["mono_sm"]).grid(row=0, column=2, sticky="e")
 
         # --- RIGHT BOTTOM: STORYLINE TIMELINE ---
         tl_panel = tk.Frame(right_vpane, bg=M3["surface_container"], highlightthickness=1, highlightbackground=M3["outline_variant"])
@@ -1593,6 +1622,37 @@ class OSVAgentEditApp:
         if hasattr(self, "_group_stories_btn"):
             has_groups = bool(self._storyline_groups_data or (self.project.storyline_plan or {}).get("time_groups"))
             self._group_stories_btn.set_enabled(has_groups and not busy)
+        self._update_reframe_buttons()
+
+    def _update_reframe_buttons(self) -> None:
+        if not hasattr(self, "_rerun_reframe_btn") or not hasattr(self, "_rerun_reframe_selected_btn"):
+            return
+        busy = (
+            self._analyzing_sources
+            or self._llm_edl_running
+            or self._storyline_running
+            or self._storyline_groups_running
+            or self._storyline_overall_running
+            or self._build_group_edls_running
+        )
+        has_edl = 0 <= self.selected_edl_idx < len(self.project.edls)
+        has_sec = (
+            has_edl
+            and 0 <= self.selected_sec_idx < len(self.project.edls[self.selected_edl_idx].segments)
+        )
+        if has_edl and not has_sec:
+            if not self._rerun_reframe_btn.winfo_manager():
+                self._rerun_reframe_btn.pack(side=tk.LEFT)
+            self._rerun_reframe_btn.set_enabled(not busy)
+        elif self._rerun_reframe_btn.winfo_manager():
+            self._rerun_reframe_btn.pack_forget()
+
+        if has_sec:
+            if not self._rerun_reframe_selected_btn.winfo_manager():
+                self._rerun_reframe_selected_btn.pack(side=tk.LEFT)
+            self._rerun_reframe_selected_btn.set_enabled(not busy)
+        elif self._rerun_reframe_selected_btn.winfo_manager():
+            self._rerun_reframe_selected_btn.pack_forget()
 
     def _set_storyline_progress(self, message: str, fraction: float | None = None, color: str | None = None) -> None:
         self._storyline_progress_var.set(message)
@@ -2889,11 +2949,24 @@ class OSVAgentEditApp:
         self._update_storyline_buttons()
         self._groups_progress_var.set(f"Grouping {len(groups)} clip group(s) into overall story chapters…")
         self._global_status_var.set("Storyline: building overall story chapters…")
+        self._show_groups_busy()
         threading.Thread(
             target=self._run_overall_story_groups_worker,
             args=(project, [dict(g) for g in groups]),
             daemon=True,
         ).start()
+
+    def _show_groups_busy(self) -> None:
+        if hasattr(self, "_groups_host") and self._groups_host.winfo_manager():
+            self._groups_host.pack_forget()
+        if hasattr(self, "_groups_busy_frame") and not self._groups_busy_frame.winfo_manager():
+            self._groups_busy_frame.pack(fill=tk.BOTH, expand=True)
+
+    def _hide_groups_busy(self) -> None:
+        if hasattr(self, "_groups_busy_frame") and self._groups_busy_frame.winfo_manager():
+            self._groups_busy_frame.pack_forget()
+        if hasattr(self, "_groups_host") and not self._groups_host.winfo_manager():
+            self._groups_host.pack(fill=tk.BOTH, expand=True)
 
     def _run_overall_story_groups_worker(
         self,
@@ -2935,6 +3008,7 @@ class OSVAgentEditApp:
         error: str | None,
     ) -> None:
         self._storyline_overall_running = False
+        self._hide_groups_busy()
         self._update_storyline_buttons()
         if self.project is not project:
             return
@@ -3545,10 +3619,45 @@ class OSVAgentEditApp:
         self._draw_timeline()
         if self._storyline_groups_visible:
             self._render_storyline_groups(self._storyline_groups_data)
+
         if added_any and final_doc is not None:
-            total_segs = len(final_doc.segments)
-            inc_count = int(final_doc.raw.get("included_count") or 0)
-            self._groups_progress_var.set(f"Added {group_id} to the timeline ({inc_count}/{total_segs} kept).")
+            target_doc = live_doc if found is not None else final_doc
+            total_segs = len(target_doc.segments)
+            inc_count = int(target_doc.raw.get("included_count") or 0)
+            # Automatically set Stab to smooth-horizon for all clips/segments before reframing
+            for seg in target_doc.segments:
+                seg.stab = "smooth-horizon"
+                if isinstance(seg.raw, dict):
+                    seg.raw["stab"] = "smooth-horizon"
+            cur = self._current_segment()
+            if cur is not None and cur[0] is target_doc:
+                self._updating_controls = True
+                self.stab_var.set("smooth-horizon")
+                self._updating_controls = False
+
+            has_360_included = any(
+                (s.raw.get("included", True) is not False)
+                and (s.is_360 or (bool(s.source_path) and Path(s.source_path).suffix.lower() == ".osv"))
+                for s in target_doc.segments
+            )
+            if has_360_included:
+                self._build_group_edls_running = True
+                self._active_group_edl_id = group_id
+                self._update_storyline_buttons()
+                target_doc.raw["status"] = "reframing"
+                msg = f"Reframing 360° sections for {group_id} (Stab=smooth-horizon)…"
+                self._groups_progress_var.set(msg)
+                self._global_status_var.set(msg)
+                _debug_log(f"[GroupFinish] Starting 360° reframe worker for group_id={group_id!r}")
+                threading.Thread(
+                    target=self._run_group_reframe_worker,
+                    args=(project, group_id, target_doc),
+                    daemon=True,
+                ).start()
+                return
+
+            self._save_project_quietly()
+            self._groups_progress_var.set(f"Added {group_id} to the timeline ({inc_count}/{total_segs} kept, Stab=smooth-horizon).")
             self._global_status_var.set(f"Added {group_id} to the timeline.")
         else:
             self._groups_progress_var.set(f"No EDL sections were produced for {group_id}; nothing was added.")
@@ -3557,6 +3666,271 @@ class OSVAgentEditApp:
         if self._pending_group_edl_queue:
             next_gid = self._pending_group_edl_queue.pop(0)
             _debug_log(f"[GroupFinish] Continuing queued story group add: next={next_gid!r} remaining={self._pending_group_edl_queue}")
+            self.root.after(0, lambda gid=next_gid: self._add_storyline_group_to_timeline(gid))
+
+    def _rerun_group_reframe_clicked(self) -> None:
+        if self._build_group_edls_running:
+            self._global_status_var.set("Reframe or group analysis is already running.")
+            return
+        project = self.project
+        if not project.edls:
+            self._global_status_var.set("No EDL on the timeline to reframe.")
+            return
+        edl_idx = self.selected_edl_idx if 0 <= self.selected_edl_idx < len(project.edls) else 0
+        target_doc = project.edls[edl_idx]
+        raw_doc = target_doc.raw if isinstance(target_doc.raw, dict) else {}
+        group_id = str(raw_doc.get("group_id") or target_doc.edl_id or target_doc.title or f"edl_{edl_idx + 1}").strip()
+        has_360_included = any(
+            (s.raw.get("included", True) is not False)
+            and (s.is_360 or (bool(s.source_path) and Path(s.source_path).suffix.lower() == ".osv"))
+            for s in target_doc.segments
+        )
+        if not has_360_included:
+            self._global_status_var.set(f"No included 360° sections in {group_id} to reframe.")
+            return
+
+        if self.player.is_playing:
+            self.player.stop()
+
+        # Clear existing keyframes and reset stabilization before re-running reframe
+        cleared_kfs = 0
+        for seg in target_doc.segments:
+            cleared_kfs += len(seg.keyframes)
+            seg.keyframes.clear()
+            seg.stab = "smooth-horizon"
+            if isinstance(seg.raw, dict):
+                seg.raw["stab"] = "smooth-horizon"
+                seg.raw.pop("reframe_note", None)
+
+        cur = self._current_segment()
+        if cur is not None and cur[0] is target_doc:
+            self._updating_controls = True
+            self.stab_var.set("smooth-horizon")
+            self._updating_controls = False
+            self._refresh_kf_ui(target_doc, cur[1])
+
+        self._llm_preview_issue = ""
+        self._redraw_preview_canvas()
+        self._rebuild_storyboard_tree()
+        self._draw_timeline()
+        self._save_project_quietly()
+
+        self._build_group_edls_running = True
+        self._active_group_edl_id = group_id
+        self._update_storyline_buttons()
+        if isinstance(target_doc.raw, dict):
+            target_doc.raw["status"] = "reframing"
+        msg = f"Re-running 360° reframe for {group_id} (cleared {cleared_kfs} KF, Stab=smooth-horizon)…"
+        self._groups_progress_var.set(msg)
+        self._global_status_var.set(msg)
+        _debug_log(f"[ReframeRerun] group_id={group_id!r} edl_idx={edl_idx} cleared_kfs={cleared_kfs}")
+        threading.Thread(
+            target=self._run_group_reframe_worker,
+            args=(project, group_id, target_doc),
+            daemon=True,
+        ).start()
+
+    def _rerun_reframe_selected_clicked(self) -> None:
+        if self._build_group_edls_running:
+            self._global_status_var.set("Reframe or group analysis is already running.")
+            return
+        project = self.project
+        if not (0 <= self.selected_edl_idx < len(project.edls)):
+            return
+        target_doc = project.edls[self.selected_edl_idx]
+        if not (0 <= self.selected_sec_idx < len(target_doc.segments)):
+            return
+        seg = target_doc.segments[self.selected_sec_idx]
+        raw_doc = target_doc.raw if isinstance(target_doc.raw, dict) else {}
+        group_id = str(raw_doc.get("group_id") or target_doc.edl_id or target_doc.title or f"edl_{self.selected_edl_idx + 1}").strip()
+        is_included = seg.raw.get("included", True) is not False
+        is_360 = seg.is_360 or (bool(seg.source_path) and Path(seg.source_path).suffix.lower() == ".osv")
+        if not (is_included and is_360):
+            self._global_status_var.set(f"Section {seg.id} is not an included 360° section.")
+            return
+
+        if self.player.is_playing:
+            self.player.stop()
+
+        cleared_kfs = len(seg.keyframes)
+        seg.keyframes.clear()
+        seg.stab = "smooth-horizon"
+        if isinstance(seg.raw, dict):
+            seg.raw["stab"] = "smooth-horizon"
+            seg.raw.pop("reframe_note", None)
+
+        self._updating_controls = True
+        self.stab_var.set("smooth-horizon")
+        self._updating_controls = False
+        self._refresh_kf_ui(target_doc, seg)
+        self._llm_preview_issue = ""
+        self._redraw_preview_canvas()
+        self._rebuild_storyboard_tree()
+        self._draw_timeline()
+        self._save_project_quietly()
+
+        self._build_group_edls_running = True
+        self._active_group_edl_id = group_id
+        self._update_storyline_buttons()
+        if isinstance(target_doc.raw, dict):
+            target_doc.raw["status"] = "reframing"
+        msg = f"Re-running 360° reframe for {group_id} · {seg.id} (cleared {cleared_kfs} KF, Stab=smooth-horizon)…"
+        self._groups_progress_var.set(msg)
+        self._global_status_var.set(msg)
+        _debug_log(f"[ReframeSelected] group_id={group_id!r} seg={seg.id!r} cleared_kfs={cleared_kfs}")
+        threading.Thread(
+            target=self._run_group_reframe_worker,
+            args=(project, group_id, target_doc, seg.id),
+            daemon=True,
+        ).start()
+
+    def _run_group_reframe_worker(
+        self,
+        project: ProjectDocument,
+        group_id: str,
+        doc: EDLDocument,
+        only_segment_id: str | None = None,
+    ) -> None:
+        import traceback
+
+        _debug_log(f"[ReframeWorker] STARTED group_id={group_id!r} segs={len(doc.segments)} only={only_segment_id!r}")
+        summary: dict[str, Any] | None = None
+        error: str | None = None
+        try:
+            from group_reframe import reframe_group_edl
+            from llm_service import create_llm_service
+
+            service = create_llm_service(**self._project_llm_kwargs(project))
+            raw_doc = doc.raw if isinstance(doc.raw, dict) else {}
+            location = str(raw_doc.get("location") or "").strip()
+            storyline = str(raw_doc.get("storyline") or "").strip()
+
+            def _on_progress(msg: str) -> None:
+                _debug_log(f"[ReframeWorker:progress] {msg}")
+                if not self._analysis_stop:
+                    self.root.after(0, lambda m=msg: (self._groups_progress_var.set(m), self._global_status_var.set(m)))
+
+            def _on_section_reframed(
+                gid: str,
+                seg: EDLSegment,
+                sheet_paths: list[Path],
+                prev_ref_path: Path | None,
+            ) -> None:
+                _debug_log(
+                    f"[ReframeWorker:section] group_id={gid!r} seg={seg.id} kfs={len(seg.keyframes)} "
+                    f"stab={seg.stab!r} sheets={len(sheet_paths)} prev_ref={prev_ref_path.name if prev_ref_path else None}"
+                )
+                if not self._analysis_stop:
+                    self.root.after(
+                        0,
+                        lambda p=project, g=gid, s=seg, sp=sheet_paths: self._apply_group_section_reframed(p, g, s, sp),
+                    )
+
+            summary = reframe_group_edl(
+                doc,
+                service,
+                group_id=group_id,
+                location=location,
+                group_storyline=storyline,
+                project_path=project.path,
+                working_folder=project.working_folder,
+                dll_path=self.renderer.dll_path,
+                only_segment_id=only_segment_id,
+                on_progress=_on_progress,
+                on_section_reframed=_on_section_reframed,
+                log_fn=_debug_log,
+            )
+        except Exception as exc:
+            error = str(exc)
+            _debug_log(f"[ReframeWorker] EXCEPTION: {exc}\n{traceback.format_exc()}")
+
+        if self._analysis_stop:
+            _debug_log(f"[ReframeWorker] ABORTED (_analysis_stop=True) group_id={group_id!r}")
+            return
+        self.root.after(
+            0,
+            lambda p=project, gid=group_id, d=doc, res=summary, err=error: self._finish_group_reframe_worker(
+                p, gid, d, res, err
+            ),
+        )
+
+    def _apply_group_section_reframed(
+        self,
+        project: ProjectDocument,
+        group_id: str,
+        seg: EDLSegment,
+        sheet_paths: list[Path],
+    ) -> None:
+        if self.project is not project:
+            return
+        found = self._find_group_edl(project, group_id)
+        if found is None:
+            return
+        edl_idx, doc = found
+        sec_idx = next((i for i, s in enumerate(doc.segments) if s is seg or s.id == seg.id), -1)
+        if sec_idx < 0:
+            return
+        self.selected_edl_idx = edl_idx
+        self.selected_sec_idx = sec_idx
+        self._updating_controls = True
+        self.yaw_var.set(seg.yaw)
+        self.pitch_var.set(seg.pitch)
+        self.fov_var.set(seg.fov)
+        self.stab_var.set(seg.stab)
+        self._updating_controls = False
+        note = str((seg.raw or {}).get("reframe_note") or "").strip() if isinstance(seg.raw, dict) else ""
+        self._llm_preview_issue = f"REFRAMED · {seg.id} ({len(seg.keyframes)} KF): {note}" if note else f"REFRAMED · {seg.id} ({len(seg.keyframes)} KF)"
+        if not self.player.is_playing:
+            self.playhead_sec = project.start_time_for(edl_idx, sec_idx) + seg.duration_sec * 0.5
+            self._schedule_render(immediate=True)
+        self._refresh_kf_ui(doc, seg)
+        self._redraw_preview_canvas()
+        self._rebuild_storyboard_tree()
+        self._draw_timeline()
+        self._save_project_quietly()
+
+    def _finish_group_reframe_worker(
+        self,
+        project: ProjectDocument,
+        group_id: str,
+        doc: EDLDocument,
+        summary: dict[str, Any] | None,
+        error: str | None,
+    ) -> None:
+        _debug_log(f"[ReframeFinish] group_id={group_id!r} error={error!r} summary={summary}")
+        self._build_group_edls_running = False
+        self._active_group_edl_id = None
+        self._update_storyline_buttons()
+        if self.project is not project:
+            return
+        if isinstance(doc.raw, dict):
+            doc.raw["status"] = "ready"
+        self._save_project_quietly()
+        self._rebuild_storyboard_tree()
+        self._draw_timeline()
+        if self._storyline_groups_visible:
+            self._render_storyline_groups(self._storyline_groups_data)
+
+        if error:
+            msg = f"Added {group_id}; reframe failed: {error}"
+        elif summary is not None:
+            reframed = int(summary.get("sections_reframed") or 0)
+            total = int(summary.get("sections_total") or 0)
+            errs = summary.get("errors") or []
+            sheets_dir = str(summary.get("out_dir") or "")
+            msg = f"Added & reframed {group_id} ({reframed}/{total} 360° sections, Stab=smooth-horizon)."
+            if errs:
+                msg += f" ({len(errs)} error(s))"
+            if sheets_dir:
+                _debug_log(f"[ReframeFinish] Saved contact sheets in: {sheets_dir}")
+        else:
+            msg = f"Added {group_id} to the timeline."
+        self._groups_progress_var.set(msg)
+        self._global_status_var.set(msg)
+
+        if self._pending_group_edl_queue:
+            next_gid = self._pending_group_edl_queue.pop(0)
+            _debug_log(f"[ReframeFinish] Continuing queued story group add: next={next_gid!r} remaining={self._pending_group_edl_queue}")
             self.root.after(0, lambda gid=next_gid: self._add_storyline_group_to_timeline(gid))
 
     def _build_storyline_clicked(self) -> None:
@@ -4005,21 +4379,26 @@ class OSVAgentEditApp:
         if self._analyzing_sources or self._llm_edl_running or self._storyline_running or not (0 <= edl_idx < len(self.project.edls)):
             return
         self.selected_edl_idx = edl_idx
+        self.selected_sec_idx = -1
         doc = self.project.edls[edl_idx]
-        if doc.segments:
-            self._select_section(edl_idx, 0, jump_playhead=True)
-        else:
-            self.selected_sec_idx = -1
-            self._show_storyline_draft_details(doc)
-            self._draw_timeline()
+        self._show_storyline_draft_details(doc)
+        self._draw_timeline()
         self._update_storyline_buttons()
 
     def _on_timeline_select_section(self, edl_idx: int, sec_idx: int, seek_sec: float | None = None) -> None:
         if self._analyzing_sources or self._llm_edl_running or self._storyline_running:
             return
+        if seek_sec is None and (edl_idx, sec_idx) == (self.selected_edl_idx, self.selected_sec_idx):
+            self.selected_sec_idx = -1
+            self._llm_preview_issue = ""
+            self._redraw_preview_canvas()
+            self._draw_timeline()
+            self._update_reframe_buttons()
+            return
         self._select_section(edl_idx, sec_idx, jump_playhead=(seek_sec is None))
         if seek_sec is not None:
             self._set_playhead(seek_sec)
+        self._update_reframe_buttons()
 
     def _on_timeline_reorder_edl(self, from_idx: int, to_idx: int) -> None:
         if self._analyzing_sources or self._llm_edl_running or self._storyline_running:

@@ -1041,7 +1041,7 @@ def build_group_edls_from_storyline(
                     pitch=0.0,
                     roll=0.0,
                     fov=115.0,
-                    stab="horizon",
+                    stab="smooth-horizon",
                     keep_audio="original" if include else "mute",
                     transcript_cue=sec_payload["transcript"],
                     note=reason,
@@ -1052,6 +1052,7 @@ def build_group_edls_from_storyline(
                         "section_index": s_idx,
                         "included": include,
                         "judge_reason": reason,
+                        "stab": "smooth-horizon",
                     },
                 )
                 included_segments.append(seg)
