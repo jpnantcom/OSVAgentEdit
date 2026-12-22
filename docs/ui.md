@@ -6,14 +6,14 @@ Full-window, non-modal entry view. It supports:
 
 - Continue/open the last project, using the app state file and `read_project_summary()`.
 - Browse for an existing DuckDB project.
-- Create a named `.duckdb` project at a selected directory.
+- Create a named `.duckdb` project from a required **Footage folder** (checked recursively on-screen for `.OSV`/`.MP4` files) and a **Save location (.duckdb folder)** that defaults to the same folder. Saving `.duckdb` on removable drives (`DRIVE_REMOVABLE`), optical drives (`DRIVE_CDROM`), or connected-camera/virtual shell paths is blocked in both the picker and creation handler; **Create New Project** stays disabled until both are valid.
 - Inspect or select the `osvpy.dll` engine.
 
-Project callbacks return control to `OSVAgentEditApp`; the view does not directly orchestrate ingestion or playback.
+Project callbacks return control to `OSVAgentEditApp`; the view does not directly orchestrate ingestion or playback. Creating a project automatically scans and loads its `working_folder` via `load_working_folder()`.
 
 ## Workspace Geometry (`OSVAgentEditApp._build_workspace_ui`)
 
-The top appbar holds **← Home**, project title/meta, status, **Open Folder…**, and **Save**. Below the header, `_main_hpane` divides the workspace horizontally into two columns:
+The top appbar holds **← Home**, project title/meta, status, and **Save** (**Open Folder…** has been removed; footage folder is chosen on the Start Page when creating a project). Below the header, `_main_hpane` divides the workspace horizontally into two columns:
 - **Left (30% initial width):** **Storyline** (`sb_panel`, sized via `sash_place(0, int(width * 0.30), 0)` on first `<Configure>`).
 - **Right (70%):** `right_vpane` divides vertically into **Preview** (`center_panel`, top) and **Timeline** (`tl_panel`, bottom).
 

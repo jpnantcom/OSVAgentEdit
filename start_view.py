@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import ctypes
 from pathlib import Path
+import sys
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -14,6 +16,61 @@ from project_store import (
     update_project_llm_settings,
 )
 from ui_theme import FONTS, M3, MaterialButton
+
+_DRIVE_REMOVABLE = 2
+_DRIVE_CDROM = 5
+
+
+def _scan_footage_counts(folder_path: str) -> tuple[int, int]:
+    """Return (osv_count, mp4_count) recursively inside folder_path."""
+    raw = str(folder_path or "").strip()
+    if not raw:
+        return (0, 0)
+    root = Path(raw)
+    if not root.is_dir():
+        return (0, 0)
+    osv_count = 0
+    mp4_count = 0
+    try:
+        for p in root.rglob("*"):
+            if not p.is_file():
+                continue
+            ext = p.suffix.lower()
+            if ext == ".osv":
+                osv_count += 1
+            elif ext == ".mp4":
+                mp4_count += 1
+    except OSError:
+        return (osv_count, mp4_count)
+    return (osv_count, mp4_count)
+
+
+def _check_disallowed_duckdb_path(folder_path: str) -> str | None:
+    """Return an error message if folder_path is on a removable drive or connected camera."""
+    raw = str(folder_path or "").strip()
+    if not raw:
+        return "Choose a save location."
+    if raw.startswith("::{") or "\\\\?\\usb" in raw.lower():
+        return "Cannot save .duckdb on a connected camera or removable device."
+    if sys.platform == "win32":
+        try:
+            resolved = Path(raw).resolve()
+        except OSError:
+            resolved = Path(raw)
+        drive = resolved.drive
+        if not drive:
+            return "Cannot save .duckdb on a connected camera or virtual shell path."
+        if not drive.startswith("\\\\"):
+            root_path = drive.rstrip("\\/") + "\\"
+            try:
+                drive_type = ctypes.windll.kernel32.GetDriveTypeW(root_path)
+            except Exception:
+                drive_type = 0
+            if drive_type == _DRIVE_REMOVABLE:
+                return f"Cannot save .duckdb on removable drive ({drive}) or connected camera."
+            if drive_type == _DRIVE_CDROM:
+                return f"Cannot save .duckdb on optical/read-only drive ({drive})."
+    return None
 
 
 class StartView(tk.Frame):
@@ -166,8 +223,12 @@ class StartView(tk.Frame):
         default_dir = state.get("last_save_dir") or str(Path("D:\\") if Path("D:\\").exists() else Path.home())
 
         self._new_name_var = tk.StringVar(value="")
+        self._new_footage_dir_var = tk.StringVar(value="")
         self._new_dir_var = tk.StringVar(value=default_dir)
         self._new_preview_var = tk.StringVar(value="")
+        self._save_dir_overridden = False
+        self._footage_valid = False
+        self._save_dir_valid = False
 
         name_wrap = tk.Frame(
             create_card,
@@ -191,7 +252,56 @@ class StartView(tk.Frame):
 
         tk.Label(
             create_card,
-            text="Save location (.duckdb folder)",
+            text="Footage folder (must contain .OSV or .MP4 files)",
+            bg=M3["surface_container"],
+            fg=M3["on_surface_muted"],
+            font=FONTS["caption"],
+        ).pack(anchor=tk.W, pady=(0, 3))
+
+        footage_row = tk.Frame(create_card, bg=M3["surface_container"])
+        footage_row.pack(fill=tk.X, pady=(0, 2))
+        footage_wrap = tk.Frame(
+            footage_row,
+            bg=M3["surface_high"],
+            highlightthickness=1,
+            highlightbackground=M3["outline_variant"],
+            padx=12,
+            pady=6,
+        )
+        footage_wrap.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 10))
+        tk.Entry(
+            footage_wrap,
+            textvariable=self._new_footage_dir_var,
+            bg=M3["surface_high"],
+            fg=M3["on_surface"],
+            insertbackground=M3["primary"],
+            relief=tk.FLAT,
+            bd=0,
+            font=FONTS["mono_sm"],
+        ).pack(fill=tk.X)
+        MaterialButton(
+            footage_row,
+            text="Browse…",
+            variant="tonal",
+            height=34,
+            padx=16,
+            bg=M3["surface_container"],
+            command=self._browse_footage_dir_clicked,
+        ).pack(side=tk.RIGHT)
+
+        self._footage_status_lbl = tk.Label(
+            create_card,
+            text="Select a folder containing .OSV or .MP4 footage.",
+            bg=M3["surface_container"],
+            fg=M3["on_surface_dim"],
+            font=FONTS["caption"],
+            anchor=tk.W,
+        )
+        self._footage_status_lbl.pack(anchor=tk.W, pady=(0, 8))
+
+        tk.Label(
+            create_card,
+            text="Save location (.duckdb folder — local fixed drive only)",
             bg=M3["surface_container"],
             fg=M3["on_surface_muted"],
             font=FONTS["caption"],
@@ -230,22 +340,19 @@ class StartView(tk.Frame):
             command=self._browse_dir_clicked,
         ).pack(side=tk.RIGHT)
 
-        tk.Label(
+        self._new_preview_lbl = tk.Label(
             create_card,
             textvariable=self._new_preview_var,
             bg=M3["surface_container"],
             fg=M3["on_surface_dim"],
             font=FONTS["mono_sm"],
             anchor=tk.W,
-        ).pack(anchor=tk.W, pady=(0, 10))
-
-        self._new_name_var.trace_add("write", lambda *_: self._update_preview())
-        self._new_dir_var.trace_add("write", lambda *_: self._update_preview())
-        self._update_preview()
+        )
+        self._new_preview_lbl.pack(anchor=tk.W, pady=(0, 10))
 
         act_row = tk.Frame(create_card, bg=M3["surface_container"])
         act_row.pack(fill=tk.X)
-        MaterialButton(
+        self._create_btn = MaterialButton(
             act_row,
             text="Create New Project",
             variant="filled",
@@ -253,7 +360,8 @@ class StartView(tk.Frame):
             padx=24,
             bg=M3["surface_container"],
             command=self._create_clicked,
-        ).pack(side=tk.LEFT)
+        )
+        self._create_btn.pack(side=tk.LEFT)
         self._error_lbl = tk.Label(
             act_row,
             text="",
@@ -263,6 +371,12 @@ class StartView(tk.Frame):
             anchor=tk.W,
         )
         self._error_lbl.pack(side=tk.LEFT, padx=(14, 0))
+
+        self._new_name_var.trace_add("write", lambda *_: self._update_preview())
+        self._new_footage_dir_var.trace_add("write", lambda *_: self._on_footage_dir_changed())
+        self._new_dir_var.trace_add("write", lambda *_: self._update_preview())
+        self._on_footage_dir_changed()
+        self._update_preview()
 
         # Card C: Engine / osvpy.dll setting
         eng_card = tk.Frame(
@@ -659,35 +773,95 @@ class StartView(tk.Frame):
         self._persist_llm_settings_to_file(chosen, cfg)
         self._on_open_project(chosen)
 
+    def _browse_footage_dir_clicked(self) -> None:
+        initial = self._new_footage_dir_var.get().strip() or self._new_dir_var.get().strip() or "D:\\"
+        if not Path(initial).is_dir():
+            initial = "D:\\" if Path("D:\\").exists() else str(Path.home())
+        chosen = filedialog.askdirectory(title="Select Footage Folder (.OSV / .MP4)", initialdir=initial)
+        if chosen:
+            self._new_footage_dir_var.set(chosen)
+
+    def _on_footage_dir_changed(self) -> None:
+        footage_dir = self._new_footage_dir_var.get().strip()
+        if not footage_dir:
+            self._footage_valid = False
+            self._footage_status_lbl.configure(text="Select a folder containing .OSV or .MP4 footage.", fg=M3["on_surface_dim"])
+            self._update_preview()
+            return
+        if not Path(footage_dir).is_dir():
+            self._footage_valid = False
+            self._footage_status_lbl.configure(text="Folder does not exist.", fg=M3["error"])
+            self._update_preview()
+            return
+        osv_count, mp4_count = _scan_footage_counts(footage_dir)
+        if osv_count + mp4_count == 0:
+            self._footage_valid = False
+            self._footage_status_lbl.configure(text="No .OSV or .MP4 files found in this folder.", fg=M3["error"])
+        else:
+            self._footage_valid = True
+            self._footage_status_lbl.configure(
+                text=f"Found {osv_count} .OSV and {mp4_count} .MP4 file(s).",
+                fg=M3["success"],
+            )
+            if not self._save_dir_overridden:
+                self._new_dir_var.set(footage_dir)
+        self._update_preview()
+
     def _browse_dir_clicked(self) -> None:
         initial = self._new_dir_var.get().strip() or "D:\\"
         if not Path(initial).is_dir():
             initial = "D:\\" if Path("D:\\").exists() else str(Path.home())
-        chosen = filedialog.askdirectory(title="Select Project Save Location", initialdir=initial)
-        if chosen:
-            self._new_dir_var.set(chosen)
+        chosen = filedialog.askdirectory(title="Select Project Save Location (Local Fixed Drive)", initialdir=initial)
+        if not chosen:
+            return
+        disallowed = _check_disallowed_duckdb_path(chosen)
+        if disallowed:
+            messagebox.showwarning("Invalid Save Location", disallowed)
+            self._error_lbl.configure(text=disallowed)
+            return
+        self._save_dir_overridden = True
+        self._new_dir_var.set(chosen)
+        self._error_lbl.configure(text="")
 
     def _update_preview(self) -> None:
         name = self._new_name_var.get().strip()
         folder = self._new_dir_var.get().strip()
-        if not name:
+        disallowed = _check_disallowed_duckdb_path(folder)
+        self._save_dir_valid = disallowed is None
+        if disallowed:
+            self._new_preview_var.set(disallowed)
+            self._new_preview_lbl.configure(fg=M3["error"])
+        elif not name:
             self._new_preview_var.set("Project file: <folder>\\<project_name>.duckdb")
-            return
-        safe_name = name[:-7] if name.lower().endswith(".duckdb") else name
-        safe_name = "".join(c for c in safe_name if c not in r'<>:"/\|?*').strip()
-        if folder and safe_name:
-            self._new_preview_var.set(f"Will create: {Path(folder) / (safe_name + '.duckdb')}")
+            self._new_preview_lbl.configure(fg=M3["on_surface_dim"])
         else:
-            self._new_preview_var.set("")
+            safe_name = name[:-7] if name.lower().endswith(".duckdb") else name
+            safe_name = "".join(c for c in safe_name if c not in r'<>:"/\|?*').strip()
+            if folder and safe_name:
+                self._new_preview_var.set(f"Will create: {Path(folder) / (safe_name + '.duckdb')}")
+            else:
+                self._new_preview_var.set("")
+            self._new_preview_lbl.configure(fg=M3["on_surface_dim"])
+        if hasattr(self, "_create_btn"):
+            self._create_btn.set_enabled(self._footage_valid and self._save_dir_valid)
 
     def _create_clicked(self) -> None:
         raw_name = self._new_name_var.get().strip()
+        footage_folder = self._new_footage_dir_var.get().strip()
         folder = self._new_dir_var.get().strip()
         if not raw_name:
             self._error_lbl.configure(text="Enter a project name.")
             return
-        if not folder:
-            self._error_lbl.configure(text="Choose a save location.")
+        if not footage_folder or not Path(footage_folder).is_dir():
+            self._error_lbl.configure(text="Select a valid footage folder containing .OSV or .MP4 files.")
+            return
+        osv_count, mp4_count = _scan_footage_counts(footage_folder)
+        if osv_count + mp4_count == 0:
+            self._error_lbl.configure(text="Selected footage folder contains no .OSV or .MP4 files.")
+            return
+        disallowed = _check_disallowed_duckdb_path(folder)
+        if disallowed:
+            self._error_lbl.configure(text=disallowed)
             return
         safe_name = raw_name[:-7] if raw_name.lower().endswith(".duckdb") else raw_name
         safe_name = "".join(c for c in safe_name if c not in r'<>:"/\|?*').strip()
@@ -709,6 +883,7 @@ class StartView(tk.Frame):
         proj = ProjectDocument(
             name=safe_name,
             path=target,
+            working_folder=str(Path(footage_folder).resolve()),
             llm_provider=cfg["provider"],
             llm_gemini_key=cfg["gemini_key"],
             llm_ollama_model=cfg["ollama_model"],

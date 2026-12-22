@@ -335,6 +335,8 @@ class OSVAgentEditApp:
         self._reset_workspace_state()
         self._mark_saved()
         self._show_workspace_view()
+        if proj.working_folder:
+            self.load_working_folder(proj.working_folder)
 
     # ==================================================================
     # Main 3-Zone Workspace: Storyline (30%) | (Preview / Timeline)
@@ -357,8 +359,7 @@ class OSVAgentEditApp:
         tk.Label(appbar, textvariable=self._proj_meta_var, bg=M3["surface_container"], fg=M3["on_surface_muted"], font=FONTS["caption"]).pack(side=tk.LEFT, padx=(12, 0))
 
         MaterialButton(appbar, text="Save", variant="filled", height=30, padx=16, bg=M3["surface_container"], command=self._save_project).pack(side=tk.RIGHT, padx=(8, 0))
-        self._select_folder_btn = MaterialButton(appbar, text="Open Folder…", variant="tonal", height=30, padx=12, bg=M3["surface_container"], command=self._select_working_folder_dialog)
-        self._select_folder_btn.pack(side=tk.RIGHT, padx=(8, 0))
+        self._select_folder_btn = None
 
         self._global_status_var = tk.StringVar(value="")
         tk.Label(appbar, textvariable=self._global_status_var, bg=M3["surface_container"], fg=M3["on_surface_muted"], font=FONTS["caption"]).pack(side=tk.RIGHT, padx=(0, 10))
