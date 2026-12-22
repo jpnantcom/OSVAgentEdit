@@ -21,15 +21,19 @@ class ReframeKeyframe:
     pitch: float = 0.0
     fov: float = 115.0
     roll: float = 0.0
+    warning: str = ""
 
-    def to_dict(self) -> dict[str, float]:
-        return {
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
             "t_sec": round(float(self.t_sec), 3),
             "yaw": round(float(self.yaw), 1),
             "pitch": round(float(self.pitch), 1),
             "fov": round(float(self.fov), 1),
             "roll": round(float(self.roll), 1),
         }
+        if self.warning:
+            out["warning"] = str(self.warning)
+        return out
 
     @classmethod
     def from_dict(cls, data: dict[str, Any], seg_in_sec: float = 0.0, fallback: tuple[float, float, float, float] = (0.0, 0.0, 115.0, 0.0)) -> "ReframeKeyframe":
@@ -52,6 +56,7 @@ class ReframeKeyframe:
             pitch=float(data.get("pitch", data.get("pitch_deg", fb_pitch))),
             fov=float(data.get("fov", data.get("fov_deg", fb_fov))),
             roll=float(data.get("roll", data.get("roll_deg", fb_roll))),
+            warning=str(data.get("warning") or ""),
         )
 
 

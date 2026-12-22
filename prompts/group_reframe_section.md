@@ -26,6 +26,7 @@ Between columns, interpolate linearly (e.g., halfway between col 1 and col 2 is 
 Reframing instructions:
 - Match the framing and camera movement to the story and dialog by placing keyframes within this section (t_sec relative to the start of this section, from 0.0 to $duration_sec).
 - Note: it is NOT necessary to view the speaker at all times — you can look at what the speaker is talking about, interesting scenery, landmarks, objects, or reactions when that tells the story better.
-- Make smooth, watchable camera transitions. Avoid unnecessary whip-pans (> 90 deg/sec) unless cutting to a different angle between beats is clearly motivated.
+- Make smooth, watchable camera transitions. Keep yaw pan speed at or below 60 deg/sec (a 90° turn needs at least 1.5 s; a 180° turn needs at least 3.0 s). Fast yaw swings (> 60 deg/sec) will be rejected.
+- Do NOT change yaw too frequently. Hold each viewing direction steady for at least 2.0 seconds before making another meaningful yaw change (>= 15°). Prefer fewer, steadier keyframes over frequent micro-adjustments.
 - If a previous-section reference strip is attached, use it for visual and framing continuity at the start of this section (either continuing smoothly or making a clean, deliberate angle change).
-- Return between 1 and $max_keyframes keyframes ordered by ascending t_sec.
+- Return between 1 and $max_keyframes keyframes ordered by ascending t_sec.$retry_feedback

@@ -852,7 +852,16 @@ class DualTrackTimeline(tk.Frame):
                 ky = y1 - 8
                 for kf in seg.keyframes:
                     kx = x0 + 6 + max(0.0, min(1.0, kf.t_sec / dur)) * max(1.0, draw_x1 - x0 - 12)
-                    c.create_polygon(kx, ky - 4, kx + 4, ky, kx, ky + 4, kx - 4, ky, fill=M3["warning"], outline=M3["scrim"])
+                    if str(getattr(kf, "warning", "") or "").strip():
+                        c.create_polygon(
+                            kx, ky - 5, kx + 5, ky, kx, ky + 5, kx - 5, ky,
+                            fill="#e53935", outline=M3["scrim"],
+                        )
+                    else:
+                        c.create_polygon(
+                            kx, ky - 4, kx + 4, ky, kx, ky + 4, kx - 4, ky,
+                            fill=M3["warning"], outline=M3["scrim"],
+                        )
 
         # Playhead indicator inside selected EDL (mapped onto matching 3-bucket section box)
         if playhead_x is not None:

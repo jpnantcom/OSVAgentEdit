@@ -8,7 +8,7 @@ Defined in `project_store.py` unless noted:
 - `SourceMediaItem`: source UUID/path, clip ID/format, duration and speech/silence totals, audio flag, analysis status/error, full Contact Sheet JSON (`contact_card`), and update timestamp.
 - `EDLDocument` (`edl_model.py`): origin path, ordered segments, raw document JSON, optional media root, default FPS, schema kind, project EDL ID, and display name.
 - `EDLSegment` (`edl_model.py`): source identity/range, beat/transcript, FPS, reframe defaults, stabilization/audio policy, 360 flag, keyframes, and raw segment JSON.
-- `ReframeKeyframe` (`edl_model.py`): yaw/pitch/roll/FOV at `t_sec` relative to its segment. Angle interpolation uses the shortest yaw arc.
+- `ReframeKeyframe` (`edl_model.py`): yaw/pitch/roll/FOV at `t_sec` relative to its segment, plus optional `warning: str` (omitted from JSON when empty, persisted via `raw_segment_json` in DuckDB). Angle interpolation uses the shortest yaw arc.
 
 `ProjectDocument.segment_at(global_sec)` returns the selected segment plus an absolute source second (`seg.in_sec + local_segment_sec`). EDL timeline duration is `out_sec - in_sec`; gaps between source ranges do not add timeline time.
 

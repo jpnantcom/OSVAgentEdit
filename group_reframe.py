@@ -29,6 +29,12 @@ MAX_ROWS_PER_PAGE = 24  # 12 seconds per page keeps height reasonable for VLLMs
 REF_DURATION_SEC = 2.0
 REF_FRAME_COUNT = 4  # last 2 seconds at 2 fps
 
+MAX_YAW_SPEED_DEG_PER_SEC = 60.0  # 90° turn >= 1.5s; 180° turn >= 3.0s
+MIN_YAW_SWING_CHECK_DEG = 10.0  # ignore tiny sub-10° jitter for speed checks
+MIN_YAW_CHANGE_INTERVAL_SEC = 2.0  # hold each viewing direction >= 2.0s before another yaw shift
+MIN_SIGNIFICANT_YAW_CHANGE_DEG = 15.0
+MAX_YAW_REFRAME_ATTEMPTS = 2  # initial attempt + 1 retry with rejection reason
+
 PROMPT_PATH = Path(__file__).resolve().parent / "prompts" / "group_reframe_section.md"
 
 GROUP_REFRAME_SCHEMA: dict[str, Any] = {
@@ -61,6 +67,70 @@ def _safe_name(value: str) -> str:
 
 def _wrap_yaw(deg: float) -> float:
     return ((float(deg) + 180.0) % 360.0) - 180.0
+
+
+def _shortest_yaw_delta_deg(yaw_from: float, yaw_to: float) -> float:
+    return ((float(yaw_to) - float(yaw_from)) + 180.0) % 360.0 - 180.0
+
+
+def validate_yaw_transitions(
+    keyframes: list[ReframeKeyframe],
+    *,
+    max_speed_deg_per_sec: float = MAX_YAW_SPEED_DEG_PER_SEC,
+    min_swing_check_deg: float = MIN_YAW_SWING_CHECK_DEG,
+    min_change_interval_sec: float = MIN_YAW_CHANGE_INTERVAL_SEC,
+    min_significant_change_deg: float = MIN_SIGNIFICANT_YAW_CHANGE_DEG,
+) -> tuple[list[str], dict[int, list[str]]]:
+    """Validate keyframes against fast yaw swings and too-frequent yaw changes.
+
+    Returns ``(reasons, warnings_by_kf_index)``. Empty ``reasons`` means all transitions pass.
+    """
+    reasons: list[str] = []
+    per_kf: dict[int, list[str]] = {}
+    last_sig_change_t: float | None = None
+
+    for i in range(1, len(keyframes)):
+        k0 = keyframes[i - 1]
+        k1 = keyframes[i]
+        dt = max(0.0, float(k1.t_sec) - float(k0.t_sec))
+        delta = _shortest_yaw_delta_deg(k0.yaw, k1.yaw)
+        abs_delta = abs(delta)
+
+        # 1. Fast yaw swing check
+        if abs_delta >= min_swing_check_deg:
+            if dt <= 1e-6:
+                reason = (
+                    f"Instant yaw jump of {abs_delta:.1f}° ({k0.yaw:.1f}° -> {k1.yaw:.1f}°) "
+                    f"at t={k1.t_sec:.2f}s (max {max_speed_deg_per_sec:.0f} deg/s)."
+                )
+                reasons.append(reason)
+                per_kf.setdefault(i, []).append(reason)
+            else:
+                speed = abs_delta / dt
+                if speed > max_speed_deg_per_sec:
+                    reason = (
+                        f"Fast yaw swing of {abs_delta:.1f}° in {dt:.2f}s ({speed:.1f} deg/s > "
+                        f"{max_speed_deg_per_sec:.0f} deg/s) between t={k0.t_sec:.2f}s ({k0.yaw:.1f}°) "
+                        f"and t={k1.t_sec:.2f}s ({k1.yaw:.1f}°)."
+                    )
+                    reasons.append(reason)
+                    per_kf.setdefault(i, []).append(reason)
+
+        # 2. Too-frequent yaw change check
+        if abs_delta >= min_significant_change_deg:
+            if last_sig_change_t is not None:
+                gap = float(k1.t_sec) - last_sig_change_t
+                if gap < min_change_interval_sec:
+                    reason = (
+                        f"Yaw changed too frequently: {gap:.2f}s since previous yaw change "
+                        f"(min {min_change_interval_sec:.1f}s) at t={k1.t_sec:.2f}s "
+                        f"({k0.yaw:.1f}° -> {k1.yaw:.1f}°, Δ={abs_delta:.1f}°)."
+                    )
+                    reasons.append(reason)
+                    per_kf.setdefault(i, []).append(reason)
+            last_sig_change_t = float(k1.t_sec)
+
+    return reasons, per_kf
 
 
 def _is_segment_360(seg: EDLSegment) -> bool:
@@ -403,6 +473,7 @@ def reframe_group_edl(
         "out_dir": str(target_dir),
         "sections_total": len(target_segments),
         "sections_reframed": 0,
+        "sections_with_yaw_warnings": 0,
         "saved_sheets": [],
         "saved_refs": [],
         "errors": [],
@@ -492,36 +563,82 @@ def reframe_group_edl(
 
             dur = max(0.0, seg.duration_sec)
             max_kfs = max(3, min(12, int(round(dur / 2.0)) + 2))
-            prompt = prompt_tpl.substitute(
-                group_id=group_id,
-                location=location or "(unspecified)",
-                group_storyline=group_storyline or "(none)",
-                section_order=str(idx),
-                total_sections=str(total_in_group),
-                segment_id=seg.id,
-                clip_id=seg.clip_id,
-                duration_sec=f"{dur:.2f}",
-                in_sec=f"{seg.in_sec:.2f}",
-                out_sec=f"{seg.out_sec:.2f}",
-                beat=seg.beat or "(none)",
-                transcript_cue=seg.transcript_cue or "(no dialog)",
-                image_description=img_desc,
-                max_keyframes=str(max_kfs),
-            )
-
             used_ref = prev_ref_path if (prev_ref_path is not None and prev_ref_path.is_file()) else None
-            try:
-                result = llm_service.generate_json(prompt, image_paths, GROUP_REFRAME_SCHEMA)
-            except Exception as exc:
-                err = f"{seg.id}: VLLM call failed ({exc})"
-                summary["errors"].append(err)
-                _log(f"[Reframe] ERROR {err}")
-                continue
 
-            kfs = _sanitize_keyframes(result.get("keyframes"), dur)
-            reasoning = str(result.get("reasoning") or "").strip()
-            if not kfs:
-                kfs = [ReframeKeyframe(t_sec=0.0, yaw=seg.yaw, pitch=seg.pitch, fov=seg.fov, roll=0.0)]
+            kfs: list[ReframeKeyframe] = []
+            reasoning = ""
+            yaw_reasons: list[str] = []
+            yaw_kf_warnings: dict[int, list[str]] = {}
+            retry_feedback = ""
+            call_failed = False
+
+            for attempt in range(1, MAX_YAW_REFRAME_ATTEMPTS + 1):
+                prompt = prompt_tpl.substitute(
+                    group_id=group_id,
+                    location=location or "(unspecified)",
+                    group_storyline=group_storyline or "(none)",
+                    section_order=str(idx),
+                    total_sections=str(total_in_group),
+                    segment_id=seg.id,
+                    clip_id=seg.clip_id,
+                    duration_sec=f"{dur:.2f}",
+                    in_sec=f"{seg.in_sec:.2f}",
+                    out_sec=f"{seg.out_sec:.2f}",
+                    beat=seg.beat or "(none)",
+                    transcript_cue=seg.transcript_cue or "(no dialog)",
+                    image_description=img_desc,
+                    max_keyframes=str(max_kfs),
+                    retry_feedback=retry_feedback,
+                )
+                try:
+                    result = llm_service.generate_json(prompt, image_paths, GROUP_REFRAME_SCHEMA)
+                except Exception as exc:
+                    err = f"{seg.id}: VLLM call failed on attempt {attempt}/{MAX_YAW_REFRAME_ATTEMPTS} ({exc})"
+                    summary["errors"].append(err)
+                    _log(f"[Reframe] ERROR {err}")
+                    call_failed = True
+                    break
+
+                kfs = _sanitize_keyframes(result.get("keyframes"), dur)
+                reasoning = str(result.get("reasoning") or "").strip()
+                if not kfs:
+                    kfs = [ReframeKeyframe(t_sec=0.0, yaw=seg.yaw, pitch=seg.pitch, fov=seg.fov, roll=0.0)]
+
+                yaw_reasons, yaw_kf_warnings = validate_yaw_transitions(kfs)
+                if not yaw_reasons:
+                    if attempt > 1:
+                        _log(f"[Reframe] {seg.id} passed yaw constraints on retry attempt {attempt}/{MAX_YAW_REFRAME_ATTEMPTS}")
+                    break
+
+                reason_block = "\n".join(f"- {r}" for r in yaw_reasons)
+                if attempt < MAX_YAW_REFRAME_ATTEMPTS:
+                    _log(
+                        f"[Reframe] REJECTED {seg.id} attempt {attempt}/{MAX_YAW_REFRAME_ATTEMPTS} "
+                        f"({len(yaw_reasons)} yaw violation(s)): {yaw_reasons}"
+                    )
+                    prev_kfs_text = [k.to_dict() for k in kfs]
+                    retry_feedback = (
+                        "\n\nPREVIOUS ATTEMPT REJECTED — please try again and fix ALL of the following issues:\n"
+                        f"{reason_block}\n"
+                        f"Previous rejected keyframes: {prev_kfs_text}\n"
+                        "Use fewer yaw changes, hold angles for at least 2.0 s, and keep yaw speed <= 60 deg/s."
+                    )
+                    if on_progress:
+                        on_progress(
+                            f"Retrying reframe for {seg.id} (yaw swing rejected, attempt {attempt + 1}/{MAX_YAW_REFRAME_ATTEMPTS})…"
+                        )
+                else:
+                    _log(
+                        f"[Reframe] WARN {seg.id} still violates yaw constraints after "
+                        f"{MAX_YAW_REFRAME_ATTEMPTS} tries; accepting with warning: {yaw_reasons}"
+                    )
+                    for kf_idx, msgs in yaw_kf_warnings.items():
+                        if 0 <= kf_idx < len(kfs):
+                            kfs[kf_idx].warning = " | ".join(msgs)
+                    summary["sections_with_yaw_warnings"] += 1
+
+            if call_failed:
+                continue
 
             seg.stab = STAB_MODE
             seg.keyframes = kfs
@@ -534,6 +651,10 @@ def reframe_group_edl(
                 seg.raw["stab"] = STAB_MODE
                 seg.raw["reframe_note"] = reasoning
                 seg.raw["reframe_sheets"] = [str(p) for p in sheet_paths]
+                if yaw_reasons:
+                    seg.raw["reframe_yaw_warnings"] = yaw_reasons
+                else:
+                    seg.raw.pop("reframe_yaw_warnings", None)
                 if used_ref is not None:
                     seg.raw["reframe_prev_ref"] = str(used_ref)
 
