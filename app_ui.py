@@ -655,6 +655,7 @@ class OSVAgentEditApp:
             on_segment_trimmed=self._on_timeline_segment_trimmed,
             on_toggle_section_included=self._toggle_section_included,
             on_remove_edl=self._on_timeline_remove_edl,
+            get_dll_path=lambda: self.renderer.dll_path,
             show_edl_view=True,
         )
         self.timeline_view.pack(fill=tk.BOTH, expand=True, padx=1, pady=1)

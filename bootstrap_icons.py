@@ -48,6 +48,10 @@ def render_bootstrap_icon(name: str, size: int = 14, color: str = "#e2e2e6") -> 
         # Official bi-x-lg (viewBox 0 0 16 16)
         _draw_rounded_stroke(draw, [(2.5 * s, 2.5 * s), (13.5 * s, 13.5 * s)], rgba, stroke_w)
         _draw_rounded_stroke(draw, [(13.5 * s, 2.5 * s), (2.5 * s, 13.5 * s)], rgba, stroke_w)
+    elif name == "plus-lg":
+        # Official bi-plus-lg (viewBox 0 0 16 16)
+        _draw_rounded_stroke(draw, [(8.0 * s, 2.0 * s), (8.0 * s, 14.0 * s)], rgba, stroke_w)
+        _draw_rounded_stroke(draw, [(2.0 * s, 8.0 * s), (14.0 * s, 8.0 * s)], rgba, stroke_w)
     else:
         raise ValueError(f"Unsupported Bootstrap icon: {name!r}")
 
