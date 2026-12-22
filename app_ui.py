@@ -2345,13 +2345,22 @@ class OSVAgentEditApp:
             grp["excluded"] = True
             grp["exclude_reason"] = reason
             self._collapsed_clip_groups.add(gid)
-            plan = dict(self.project.storyline_plan or {})
-            plan["time_groups"] = self._storyline_groups_data
-            self.project.storyline_plan = plan
-            self._save_project_quietly()
             _debug_log(f"[ClipGroupExclude] group_id={gid!r} excluded=True reason={reason!r} collapsed=True")
-            if self._storyline_groups_visible:
-                self._render_storyline_groups(self._storyline_groups_data)
+        else:
+            grp["excluded"] = False
+            grp.pop("exclude_reason", None)
+            if existing_excluded_sg is not None:
+                existing_excluded_sg["excluded"] = False
+                existing_excluded_sg.pop("exclude_reason", None)
+            self._collapsed_clip_groups.discard(gid)
+            _debug_log(f"[ClipGroupExclude] group_id={gid!r} excluded=False")
+        plan = dict(self.project.storyline_plan or {})
+        plan["time_groups"] = self._storyline_groups_data
+        plan["story_groups"] = self._storyline_story_groups
+        self.project.storyline_plan = plan
+        self._save_project_quietly()
+        if self._storyline_groups_visible:
+            self._render_storyline_groups(self._storyline_groups_data)
 
     def _build_storyline_group_card(self, group: dict[str, Any], width: int, *, indented: bool = False) -> tk.Frame:
         group_id = str(group.get("group_id") or "")
@@ -2424,16 +2433,6 @@ class OSVAgentEditApp:
             for doc in self.project.edls
         )
         adding = self._active_group_edl_id == group_id
-        add_button = MaterialButton(
-            header_row,
-            text="Adding…" if adding else ("Added" if already_added else "Add to Timeline"),
-            variant="tonal" if (already_added and not adding) else "filled",
-            height=26,
-            padx=8,
-            bg=M3["surface_container"],
-            command=lambda gid=group_id: self._add_storyline_group_to_timeline(gid),
-        )
-        add_button.pack(side=tk.RIGHT, padx=(6, 0))
         busy = (
             self._analyzing_sources
             or self._llm_edl_running
@@ -2442,9 +2441,32 @@ class OSVAgentEditApp:
             or self._storyline_overall_running
             or self._build_group_edls_running
         )
-        btn_enabled = bool(group_id) and not already_added and not busy
-        add_button.set_enabled(btn_enabled)
-        if not is_excluded_group:
+        if is_excluded_group:
+            include_button = MaterialButton(
+                header_row,
+                text="Include",
+                variant="tonal",
+                height=26,
+                padx=8,
+                bg=M3["surface_container"],
+                command=lambda gid=group_id: self._set_clip_group_excluded(gid, False),
+            )
+            include_button.pack(side=tk.RIGHT, padx=(6, 0))
+            btn_enabled = bool(group_id) and not busy
+            include_button.set_enabled(btn_enabled)
+        else:
+            add_button = MaterialButton(
+                header_row,
+                text="Adding…" if adding else ("Added" if already_added else "Add to Timeline"),
+                variant="tonal" if (already_added and not adding) else "filled",
+                height=26,
+                padx=8,
+                bg=M3["surface_container"],
+                command=lambda gid=group_id: self._add_storyline_group_to_timeline(gid),
+            )
+            add_button.pack(side=tk.RIGHT, padx=(6, 0))
+            btn_enabled = bool(group_id) and not already_added and not busy
+            add_button.set_enabled(btn_enabled)
             exclude_button = MaterialButton(
                 header_row,
                 text="Exclude",
