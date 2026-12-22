@@ -1034,20 +1034,22 @@ class DualTrackTimeline(tk.Frame):
                 and seg.id == self._reframing_segment_id
                 and (self._reframing_group_id is None or doc_gid == self._reframing_group_id or not doc_gid)
             )
+            is_analyzing = isinstance(seg.raw, dict) and bool(seg.raw.get("analyzing"))
+            is_shimmering = is_reframing or is_analyzing
             is_excluded = isinstance(seg.raw, dict) and seg.raw.get("included") is False
             is_sel = sec_idx == self._selected_sec_idx
-            fill_color = M3["surface_high"] if is_reframing else (M3["surface_container"] if is_excluded else color)
-            outline_color = M3["primary"] if (is_sel or is_reframing) else (M3["outline_variant"] if is_excluded else M3["surface"])
+            fill_color = M3["surface_high"] if is_shimmering else (M3["surface_container"] if is_excluded else color)
+            outline_color = M3["primary"] if (is_sel or is_shimmering) else (M3["outline_variant"] if is_excluded else M3["surface"])
             rect_kwargs: dict = {
                 "fill": fill_color,
                 "outline": outline_color,
-                "width": 2 if (is_sel or is_reframing) else 1,
+                "width": 2 if (is_sel or is_shimmering) else 1,
             }
-            if is_excluded and not is_sel and not is_reframing:
+            if is_excluded and not is_sel and not is_shimmering:
                 rect_kwargs["dash"] = (3, 2)
             c.create_rectangle(x0 + 1, y0 + 2, draw_x1, y1 - 2, **rect_kwargs)
 
-            if is_reframing:
+            if is_shimmering:
                 inner_w = max(8.0, draw_x1 - (x0 + 2))
                 band_w = max(18.0, inner_w * 0.28)
                 center = (x0 + 2) + (inner_w + band_w) * self._shimmer_phase - band_w * 0.5
@@ -1064,7 +1066,7 @@ class DualTrackTimeline(tk.Frame):
             card_inner_w = max(40.0, (draw_x1 - x0) - 16.0)
 
             # Header row: title only (no clip name, date, or time) + selected-only icon button
-            show_toggle_icon = is_sel and not is_reframing
+            show_toggle_icon = is_sel and not is_shimmering
             title_w = card_inner_w - (SEC_ICON_BTN_SIZE + 6 if show_toggle_icon else 0)
             sec_title = seg.beat or seg.label
             c.create_text(
@@ -1125,10 +1127,10 @@ class DualTrackTimeline(tk.Frame):
 
             # Text area below thumbnails: full-width dialog; dropped reason ONLY when selected, in a bottom-aligned box
             text_y = ty0 + th + 6
-            if is_reframing:
+            if is_shimmering:
                 c.create_text(
                     x0 + 8, text_y,
-                    text="Reframing…",
+                    text="Analyzing…" if is_analyzing else "Reframing…",
                     anchor=tk.NW,
                     fill=M3["primary"],
                     font=FONTS["mono_sm"],
@@ -1167,7 +1169,7 @@ class DualTrackTimeline(tk.Frame):
                         )
                         c.tag_lower(box_id, drop_tid)
 
-            if not is_reframing and seg.keyframes and dur > 0:
+            if not is_shimmering and seg.keyframes and dur > 0:
                 ky = y1 - 8
                 for kf in seg.keyframes:
                     kx = x0 + 6 + max(0.0, min(1.0, kf.t_sec / dur)) * max(1.0, draw_x1 - x0 - 12)

@@ -1870,7 +1870,7 @@ class OSVAgentEditApp:
         self._tick_reframe_shimmer()
 
     def _tick_reframe_shimmer(self) -> None:
-        if not self._reframe_running:
+        if not (self._reframe_running or self._build_group_edls_running):
             self._reframe_shimmer_after_id = None
             return
         self._reframe_shimmer_phase = (self._reframe_shimmer_phase + 0.06) % 1.0
@@ -3605,6 +3605,7 @@ class OSVAgentEditApp:
             f"[AddGroupClick] Inserted live EDL doc id={live_doc.edl_id} at idx={new_idx} "
             f"clips={len(group.get('clips') or [])} sources={len(sources)}"
         )
+        self._start_reframe_shimmer()
         self._rebuild_storyboard_tree()
         self._draw_timeline()
 
@@ -3645,6 +3646,17 @@ class OSVAgentEditApp:
                 if not self._analysis_stop:
                     self.root.after(0, lambda p=project, g=gid, st=storyline: self._apply_group_storyline(p, g, st))
 
+            def _on_section_analyzing(gid: str, seg: EDLSegment) -> None:
+                _debug_log(
+                    f"[GroupWorker:analyzing] group_id={gid!r} seg={seg.id} clip={seg.clip_id} "
+                    f"range={seg.in_sec:.2f}-{seg.out_sec:.2f} beat={seg.beat!r}"
+                )
+                if not self._analysis_stop:
+                    self.root.after(
+                        0,
+                        lambda p=project, g=gid, s=seg: self._apply_group_section_analyzing(p, g, s),
+                    )
+
             def _on_section_judged(gid: str, seg: EDLSegment, judged_entry: dict[str, Any]) -> None:
                 _debug_log(
                     f"[GroupWorker:section] group_id={gid!r} seg={seg.id} clip={seg.clip_id} "
@@ -3663,6 +3675,7 @@ class OSVAgentEditApp:
                 **self._project_llm_kwargs(project),
                 on_progress=_on_progress,
                 on_group_storyline=_on_group_storyline,
+                on_section_analyzing=_on_section_analyzing,
                 on_section_judged=_on_section_judged,
             )
             _debug_log(
@@ -3706,6 +3719,50 @@ class OSVAgentEditApp:
         if self._storyline_groups_visible:
             self._render_storyline_groups(self._storyline_groups_data)
 
+    def _apply_group_section_analyzing(
+        self,
+        project: ProjectDocument,
+        group_id: str,
+        seg: EDLSegment,
+    ) -> None:
+        if self.project is not project:
+            return
+        found = self._find_group_edl(project, group_id)
+        if found is None:
+            _debug_log(f"[ApplyAnalyzing] LIVE DOC NOT FOUND for group_id={group_id!r}")
+            return
+        edl_idx, doc = found
+        existing_idx = next((i for i, s in enumerate(doc.segments) if s.id == seg.id), None)
+        if existing_idx is not None:
+            doc.segments[existing_idx] = seg
+            sec_idx = existing_idx
+        else:
+            doc.segments.append(seg)
+            sec_idx = len(doc.segments) - 1
+        if not doc.raw.get("source_path") and seg.source_path:
+            doc.raw["source_path"] = seg.source_path
+
+        self._llm_preview_issue = (
+            f"ANALYZING · {seg.clip_id} ({seg.in_sec:.1f}–{seg.out_sec:.1f}s): "
+            "vLLM is evaluating this section…"
+        )
+        self.selected_edl_idx = edl_idx
+        self.selected_sec_idx = sec_idx
+        if not self.player.is_playing:
+            self.playhead_sec = project.start_time_for(edl_idx, sec_idx) + seg.duration_sec * 0.5
+            self._schedule_render(immediate=True)
+        self._refresh_kf_ui(doc, seg)
+        self._redraw_preview_canvas()
+
+        if self._reframe_shimmer_after_id is None:
+            self._start_reframe_shimmer()
+        self._rebuild_storyboard_tree()
+        self._draw_timeline()
+        msg = f"EDL Judge {group_id}: analyzing {seg.beat}…"
+        _debug_log(f"[ApplyAnalyzing] {msg}")
+        self._groups_progress_var.set(msg)
+        self._global_status_var.set(msg)
+
     def _apply_group_section_judged(
         self,
         project: ProjectDocument,
@@ -3720,10 +3777,16 @@ class OSVAgentEditApp:
             _debug_log(f"[ApplySection] LIVE DOC NOT FOUND for group_id={group_id!r}")
             return
         edl_idx, doc = found
-        doc.segments.append(seg)
-        new_sec_idx = len(doc.segments) - 1
-        total_judged = len(doc.segments)
-        included_count = sum(1 for s in doc.segments if s.raw.get("included", True))
+        existing_idx = next((i for i, s in enumerate(doc.segments) if s.id == seg.id), None)
+        if existing_idx is not None:
+            doc.segments[existing_idx] = seg
+            new_sec_idx = existing_idx
+        else:
+            doc.segments.append(seg)
+            new_sec_idx = len(doc.segments) - 1
+        completed = [s for s in doc.segments if not (isinstance(s.raw, dict) and s.raw.get("analyzing"))]
+        total_judged = len(completed)
+        included_count = sum(1 for s in completed if s.raw.get("included", True))
         doc.raw["total_judged"] = total_judged
         doc.raw["included_count"] = included_count
         if not doc.raw.get("source_path") and seg.source_path:
@@ -3782,8 +3845,12 @@ class OSVAgentEditApp:
         found = self._find_group_edl(project, group_id)
         if error or updated_groups is None:
             self._pending_group_edl_queue.clear()
+            self._stop_reframe_shimmer()
             if found is not None:
                 f_idx, f_doc = found
+                f_doc.segments = [
+                    s for s in f_doc.segments if not (isinstance(s.raw, dict) and s.raw.get("analyzing"))
+                ]
                 if not f_doc.segments:
                     del project.edls[f_idx]
                     self.selected_edl_idx = min(self.selected_edl_idx, len(project.edls) - 1)
@@ -3846,6 +3913,7 @@ class OSVAgentEditApp:
             self.playhead_sec = 0.0
             added_any = True
 
+        self._stop_reframe_shimmer()
         self._save_project_quietly()
         self._rebuild_storyboard_tree()
         self._draw_timeline()

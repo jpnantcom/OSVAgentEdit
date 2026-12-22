@@ -889,6 +889,7 @@ def build_group_edls_from_storyline(
     env_path: str | Path | None = None,
     on_progress: Callable[[str], None] | None = None,
     on_group_storyline: Callable[[str, str], None] | None = None,
+    on_section_analyzing: Callable[[str, EDLSegment], None] | None = None,
     on_section_judged: Callable[[str, EDLSegment, dict[str, Any]], None] | None = None,
 ) -> tuple[list[dict[str, Any]], list[EDLDocument]]:
     """For each storyline group: draft overall storyline, judge each contact-sheet section, and build group EDLs."""
@@ -994,6 +995,41 @@ def build_group_edls_from_storyline(
                 if sec_payload["end_sec"] <= sec_payload["start_sec"]:
                     continue
 
+                seg_num = len(included_segments) + 1
+                seg_id = f"{group_id}_S{seg_num:02d}"
+                initial_beat = (
+                    sec_payload["transcript"][:40] if sec_payload["transcript"] else f"{clip_id} #{s_idx}"
+                )
+                if on_section_analyzing:
+                    pending_seg = EDLSegment(
+                        id=seg_id,
+                        clip_id=clip_id,
+                        source_path=src.file_path,
+                        beat=initial_beat,
+                        in_sec=sec_payload["start_sec"],
+                        out_sec=sec_payload["end_sec"],
+                        fps=float(card.get("fps") or 50.0),
+                        yaw=0.0,
+                        pitch=0.0,
+                        roll=0.0,
+                        fov=115.0,
+                        stab="smooth-horizon",
+                        keep_audio="original",
+                        transcript_cue=sec_payload["transcript"],
+                        note="",
+                        is_360=is_360,
+                        keyframes=[],
+                        raw={
+                            "group_id": group_id,
+                            "section_index": s_idx,
+                            "included": True,
+                            "judge_reason": "",
+                            "stab": "smooth-horizon",
+                            "analyzing": True,
+                        },
+                    )
+                    on_section_analyzing(group_id, pending_seg)
+
                 judge_prompt = judge_tpl.substitute(
                     header_time=header_time,
                     location=location,
@@ -1025,12 +1061,9 @@ def build_group_edls_from_storyline(
                     "beat": beat,
                 }
                 judged_sections.append(judged_entry)
-                seg_num = len(included_segments) + 1
-                seg_beat = beat or (
-                    sec_payload["transcript"][:40] if sec_payload["transcript"] else f"{clip_id} #{s_idx}"
-                )
+                seg_beat = beat or initial_beat
                 seg = EDLSegment(
-                    id=f"{group_id}_S{seg_num:02d}",
+                    id=seg_id,
                     clip_id=clip_id,
                     source_path=src.file_path,
                     beat=seg_beat,
