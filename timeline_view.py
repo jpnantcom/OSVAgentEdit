@@ -57,6 +57,9 @@ class DualTrackTimeline(tk.Frame):
         self._show_edl_view = show_edl_view
 
         self._blocked = False
+        self._reframing_group_id: str | None = None
+        self._reframing_segment_id: str | None = None
+        self._shimmer_phase: float = 0.0
         self._selected_edl_idx = -1
         self._selected_sec_idx = -1
         self._playhead_sec = 0.0
@@ -163,15 +166,26 @@ class DualTrackTimeline(tk.Frame):
         selected_edl_idx: int,
         selected_sec_idx: int,
         playhead_sec: float,
+        reframing_group_id: str | None = None,
+        reframing_segment_id: str | None = None,
     ) -> None:
         if self._show_edl_view and selected_edl_idx != self._selected_edl_idx:
             self._bot_canvas.xview_moveto(0.0)
         self._blocked = blocked
-        self._top_hint_var.set("Locked during analysis" if blocked else "Click group to view EDL sections  ·  Drag to reorder")
+        self._reframing_group_id = reframing_group_id
+        self._reframing_segment_id = reframing_segment_id
+        self._top_hint_var.set(
+            "Locked during analysis" if blocked else ("AI is Reframing…" if reframing_group_id else "Click group to view EDL sections  ·  Drag to reorder")
+        )
         self._selected_edl_idx = selected_edl_idx
         self._selected_sec_idx = selected_sec_idx
         self._playhead_sec = playhead_sec
         self.redraw()
+
+    def set_shimmer_phase(self, phase: float) -> None:
+        self._shimmer_phase = phase % 1.0
+        if self._show_edl_view:
+            self._draw_bottom()
 
     def redraw(self) -> None:
         self._draw_top()
@@ -584,8 +598,12 @@ class DualTrackTimeline(tk.Frame):
         inc_n = sum(1 for s in doc.segments if not (isinstance(s.raw, dict) and s.raw.get("included") is False))
         name = doc.name or (doc.path.stem if doc.path else f"Group {self._selected_edl_idx + 1}")
         self._bot_title_var.set(f"GROUP EDL · {name}  ({total:.1f}s · {inc_n}/{len(doc.segments)} kept)")
+        is_reframe_busy = self._reframing_group_id is not None or self._reframing_segment_id is not None
         self._bot_hint_var.set(
-            "Locked during analysis" if self._blocked else "Click section to preview  ·  Click Include/Exclude pill  ·  Dimmed = dropped"
+            "Locked during analysis" if self._blocked else (
+                "AI is Reframing… (scrub other sections)" if is_reframe_busy
+                else "Click section to preview  ·  Click Include/Exclude pill  ·  Dimmed = dropped"
+            )
         )
 
         if total <= 0 or not doc.segments:
@@ -654,18 +672,36 @@ class DualTrackTimeline(tk.Frame):
             self._bot_boxes.append((x0, draw_x1, sec_idx, start_in_edl, end_in_edl))
 
             color = palette[sec_idx % len(palette)]
+            doc_gid = str(raw_doc.get("group_id") or doc.edl_id or doc.title or "").strip()
+            is_reframing = (
+                self._reframing_segment_id is not None
+                and seg.id == self._reframing_segment_id
+                and (self._reframing_group_id is None or doc_gid == self._reframing_group_id or not doc_gid)
+            )
             is_excluded = isinstance(seg.raw, dict) and seg.raw.get("included") is False
             is_sel = sec_idx == self._selected_sec_idx
-            fill_color = M3["surface_container"] if is_excluded else color
-            outline_color = M3["primary"] if is_sel else (M3["outline_variant"] if is_excluded else M3["surface"])
+            fill_color = M3["surface_high"] if is_reframing else (M3["surface_container"] if is_excluded else color)
+            outline_color = M3["primary"] if (is_sel or is_reframing) else (M3["outline_variant"] if is_excluded else M3["surface"])
             rect_kwargs: dict = {
                 "fill": fill_color,
                 "outline": outline_color,
-                "width": 2 if is_sel else 1,
+                "width": 2 if (is_sel or is_reframing) else 1,
             }
-            if is_excluded and not is_sel:
+            if is_excluded and not is_sel and not is_reframing:
                 rect_kwargs["dash"] = (3, 2)
             c.create_rectangle(x0 + 1, y0 + 2, draw_x1, y1 - 2, **rect_kwargs)
+
+            if is_reframing:
+                card_w = max(8.0, draw_x1 - (x0 + 2))
+                band_w = max(18.0, card_w * 0.28)
+                center = (x0 + 2) + (card_w + band_w) * self._shimmer_phase - band_w * 0.5
+                for mult, shade in ((1.0, M3["surface_highest"]), (0.55, M3["outline_variant"]), (0.25, M3["primary_container"])):
+                    bw = band_w * mult
+                    sx0 = max(x0 + 2, center - bw * 0.5)
+                    sx1 = min(draw_x1 - 1, center + bw * 0.5)
+                    if sx1 > sx0:
+                        c.create_rectangle(sx0, y0 + 3, sx1, y1 - 3, fill=shade, outline="")
+                c.create_rectangle(x0 + 1, y0 + 2, draw_x1, y1 - 2, fill="", outline=M3["primary"], width=2)
 
             text_color = M3["on_surface_dim"] if is_excluded else M3["on_surface"]
             sub_color = M3["on_surface_dim"] if is_excluded else M3["on_surface_muted"]
@@ -683,12 +719,12 @@ class DualTrackTimeline(tk.Frame):
                 )
                 c.create_text(
                     x0 + 8, y0 + 31,
-                    text=f"{seg.clip_id} · {seg.in_sec:.1f}–{seg.out_sec:.1f}s",
+                    text="Reframing…" if is_reframing else f"{seg.clip_id} · {seg.in_sec:.1f}–{seg.out_sec:.1f}s",
                     anchor=tk.W,
-                    fill=sub_color,
+                    fill=M3["primary"] if is_reframing else sub_color,
                     font=FONTS["mono_sm"],
                 )
-                if is_excluded and draw_x1 - x0 > 120:
+                if is_excluded and not is_reframing and draw_x1 - x0 > 120:
                     drop_reason = str((seg.raw or {}).get("judge_reason") or seg.note or "").strip().replace("\n", " ")
                     drop_lbl = f"DROPPED: {drop_reason}" if drop_reason else "DROPPED"
                     if len(drop_lbl) > 40:
@@ -701,22 +737,23 @@ class DualTrackTimeline(tk.Frame):
                         font=("Segoe UI", 7),
                     )
 
-            # Clickable Include / Exclude pill on each section box
-            pill_w = 50
-            pill_h = 16
-            if draw_x1 - x0 >= pill_w + 8:
-                bx1 = draw_x1 - 5
-                bx0 = bx1 - pill_w
-                by0 = y0 + 5
-                by1 = by0 + pill_h
-                pill_text = "Include" if is_excluded else "Exclude"
-                pill_bg = M3["primary"] if is_excluded else M3["surface_high"]
-                pill_fg = M3["on_primary"] if is_excluded else M3["on_surface_muted"]
-                c.create_rectangle(bx0, by0, bx1, by1, fill=pill_bg, outline=M3["outline_variant"], width=1)
-                c.create_text((bx0 + bx1) / 2.0, (by0 + by1) / 2.0, text=pill_text, fill=pill_fg, font=("Segoe UI", 7, "bold"))
-                self._toggle_btns.append((bx0, by0, bx1, by1, sec_idx))
+            # Clickable Include / Exclude pill (hidden while section is being reframed)
+            if not is_reframing:
+                pill_w = 50
+                pill_h = 16
+                if draw_x1 - x0 >= pill_w + 8:
+                    bx1 = draw_x1 - 5
+                    bx0 = bx1 - pill_w
+                    by0 = y0 + 5
+                    by1 = by0 + pill_h
+                    pill_text = "Include" if is_excluded else "Exclude"
+                    pill_bg = M3["primary"] if is_excluded else M3["surface_high"]
+                    pill_fg = M3["on_primary"] if is_excluded else M3["on_surface_muted"]
+                    c.create_rectangle(bx0, by0, bx1, by1, fill=pill_bg, outline=M3["outline_variant"], width=1)
+                    c.create_text((bx0 + bx1) / 2.0, (by0 + by1) / 2.0, text=pill_text, fill=pill_fg, font=("Segoe UI", 7, "bold"))
+                    self._toggle_btns.append((bx0, by0, bx1, by1, sec_idx))
 
-            if seg.keyframes and dur > 0:
+            if not is_reframing and seg.keyframes and dur > 0:
                 ky = y1 - 12
                 for kf in seg.keyframes:
                     kx = x0 + max(0.0, min(1.0, kf.t_sec / dur)) * (draw_x1 - x0)
@@ -736,6 +773,18 @@ class DualTrackTimeline(tk.Frame):
                 return sec_idx
         return None
 
+    def _is_sec_reframing(self, doc: EDLDocument, sec_idx: int) -> bool:
+        if self._reframing_segment_id is None or not (0 <= sec_idx < len(doc.segments)):
+            return False
+        seg = doc.segments[sec_idx]
+        if seg.id != self._reframing_segment_id:
+            return False
+        if self._reframing_group_id is None:
+            return True
+        raw_doc = doc.raw if isinstance(doc.raw, dict) else {}
+        doc_gid = str(raw_doc.get("group_id") or doc.edl_id or doc.title or "").strip()
+        return doc_gid == self._reframing_group_id or not doc_gid
+
     def _hit_bot(self, x: float) -> tuple[int, str] | None:
         for x0, x1, sec_idx, _s, _e in self._bot_boxes:
             if x0 <= x <= x1:
@@ -743,7 +792,8 @@ class DualTrackTimeline(tk.Frame):
         return None
 
     def _on_bot_hover(self, event: tk.Event) -> None:
-        if self._blocked:
+        if self._blocked or self._reframing_group_id is not None or self._reframing_segment_id is not None:
+            self._bot_canvas.configure(cursor="arrow")
             return
         px = self._bot_canvas.canvasx(event.x)
         py = self._bot_canvas.canvasy(event.y)
@@ -758,12 +808,18 @@ class DualTrackTimeline(tk.Frame):
         proj = self._get_project()
         if not (0 <= self._selected_edl_idx < len(proj.edls)):
             return
+        doc = proj.edls[self._selected_edl_idx]
+        is_reframe_busy = self._reframing_group_id is not None or self._reframing_segment_id is not None
         pointer_x = self._bot_canvas.canvasx(event.x)
         pointer_y = self._bot_canvas.canvasy(event.y)
         toggle_sec_idx = self._hit_toggle_btn(pointer_x, pointer_y)
         if toggle_sec_idx is not None:
-            if self._on_toggle_section_included is not None:
+            if not is_reframe_busy and self._on_toggle_section_included is not None:
                 self._on_toggle_section_included(self._selected_edl_idx, toggle_sec_idx)
+            return
+
+        hit = self._hit_bot(pointer_x)
+        if hit is not None and self._is_sec_reframing(doc, hit[0]):
             return
 
         # Click or scrub inside the selected EDL (drag-to-resize disabled)
@@ -772,7 +828,15 @@ class DualTrackTimeline(tk.Frame):
     def _on_bot_drag(self, event: tk.Event) -> None:
         if self._blocked:
             return
-        self._seek_bot(self._bot_canvas.canvasx(event.x))
+        proj = self._get_project()
+        if not (0 <= self._selected_edl_idx < len(proj.edls)):
+            return
+        doc = proj.edls[self._selected_edl_idx]
+        pointer_x = self._bot_canvas.canvasx(event.x)
+        hit = self._hit_bot(pointer_x)
+        if hit is not None and self._is_sec_reframing(doc, hit[0]):
+            return
+        self._seek_bot(pointer_x)
 
     def _on_bot_release(self, _event: tk.Event) -> None:
         self._bot_canvas.configure(cursor="arrow")

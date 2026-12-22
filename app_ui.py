@@ -248,6 +248,11 @@ class OSVAgentEditApp:
         self._storyline_groups_running = False
         self._storyline_samples_running = False
         self._build_group_edls_running = False
+        self._reframe_running = False
+        self._reframing_group_id: str | None = None
+        self._reframing_segment_id: str | None = None
+        self._reframe_shimmer_after_id: str | None = None
+        self._reframe_shimmer_phase: float = 0.0
         self._active_group_edl_id: str | None = None
         self._storyline_groups_visible = False
         self._storyline_groups_data: list[dict[str, Any]] = []
@@ -555,6 +560,8 @@ class OSVAgentEditApp:
 
         ctrl = tk.Frame(self._preview_pane, bg=M3["surface"], pady=10)
         ctrl.pack(fill=tk.X)
+        self._reframe_ctrl_frame = ctrl
+        self._reframe_scales: list[tk.Scale] = []
         self.yaw_var = tk.DoubleVar(value=180.0)
         self.pitch_var = tk.DoubleVar(value=0.0)
         self.fov_var = tk.DoubleVar(value=115.0)
@@ -572,6 +579,7 @@ class OSVAgentEditApp:
         stab_cb = ttk.Combobox(stab_col, textvariable=self.stab_var, values=("off", "horizon", "full", "smooth", "smooth-horizon"), width=11, state="readonly", style="M3.TCombobox")
         stab_cb.pack(anchor=tk.W, pady=(4, 0))
         stab_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_reframe_changed())
+        self._reframe_stab_cb = stab_cb
 
         kf_col = tk.Frame(ctrl, bg=M3["surface"])
         kf_col.grid(row=0, column=4, sticky="ew", padx=(10, 0))
@@ -579,10 +587,26 @@ class OSVAgentEditApp:
         tk.Label(kf_col, textvariable=self.kf_status_var, bg=M3["surface"], fg=M3["on_surface_dim"], font=("Segoe UI", 7, "bold")).pack(anchor=tk.W)
         kf_btns = tk.Frame(kf_col, bg=M3["surface"])
         kf_btns.pack(anchor=tk.W, pady=(3, 0))
-        MaterialButton(kf_btns, text="+ KF", variant="tonal", height=26, padx=10, bg=M3["surface"], command=self._add_or_update_keyframe).pack(side=tk.LEFT, padx=(0, 4))
-        MaterialButton(kf_btns, text="- KF", variant="outlined", height=26, padx=10, bg=M3["surface"], command=self._remove_keyframe).pack(side=tk.LEFT)
+        self._reframe_kf_add_btn = MaterialButton(kf_btns, text="+ KF", variant="tonal", height=26, padx=10, bg=M3["surface"], command=self._add_or_update_keyframe)
+        self._reframe_kf_add_btn.pack(side=tk.LEFT, padx=(0, 4))
+        self._reframe_kf_rm_btn = MaterialButton(kf_btns, text="- KF", variant="outlined", height=26, padx=10, bg=M3["surface"], command=self._remove_keyframe)
+        self._reframe_kf_rm_btn.pack(side=tk.LEFT)
         for c in range(3):
             ctrl.columnconfigure(c, weight=1)
+
+        self._reframe_busy_overlay = tk.Frame(
+            ctrl,
+            bg=M3["surface_container"],
+            highlightthickness=1,
+            highlightbackground=M3["primary"],
+        )
+        tk.Label(
+            self._reframe_busy_overlay,
+            text="AI is Reframing...",
+            bg=M3["surface_container"],
+            fg=M3["primary"],
+            font=FONTS["label"],
+        ).pack(expand=True)
 
         playback_bar = tk.Frame(self._preview_pane, bg=M3["surface"], pady=4)
         playback_bar.pack(fill=tk.X)
@@ -649,7 +673,10 @@ class OSVAgentEditApp:
             if not self._updating_controls:
                 self._on_reframe_changed()
 
-        tk.Scale(box, from_=lo, to=hi, orient=tk.HORIZONTAL, variable=var, showvalue=False, resolution=1, bg=M3["surface"], fg=M3["primary"], troughcolor=M3["surface_highest"], activebackground=M3["primary_hover"], highlightthickness=0, bd=0, sliderrelief=tk.FLAT, sliderlength=14, width=6, command=on_slide).pack(fill=tk.X)
+        scale = tk.Scale(box, from_=lo, to=hi, orient=tk.HORIZONTAL, variable=var, showvalue=False, resolution=1, bg=M3["surface"], fg=M3["primary"], troughcolor=M3["surface_highest"], activebackground=M3["primary_hover"], highlightthickness=0, bd=0, sliderrelief=tk.FLAT, sliderlength=14, width=6, command=on_slide)
+        scale.pack(fill=tk.X)
+        if hasattr(self, "_reframe_scales"):
+            self._reframe_scales.append(scale)
         var.trace_add("write", lambda *_: val_lbl.configure(text=f"{var.get():.0f}°"))
 
     def _set_sources_hover(self, active: bool) -> None:
@@ -1634,6 +1661,7 @@ class OSVAgentEditApp:
             or self._storyline_groups_running
             or self._storyline_overall_running
             or self._build_group_edls_running
+            or self._reframe_running
         )
         has_edl = 0 <= self.selected_edl_idx < len(self.project.edls)
         has_sec = (
@@ -1653,6 +1681,45 @@ class OSVAgentEditApp:
             self._rerun_reframe_selected_btn.set_enabled(not busy)
         elif self._rerun_reframe_selected_btn.winfo_manager():
             self._rerun_reframe_selected_btn.pack_forget()
+
+    def _set_reframe_controls_busy(self, busy: bool) -> None:
+        if hasattr(self, "_reframe_scales"):
+            for sc in self._reframe_scales:
+                sc.configure(state=tk.DISABLED if busy else tk.NORMAL)
+        if hasattr(self, "_reframe_stab_cb"):
+            self._reframe_stab_cb.configure(state="disabled" if busy else "readonly")
+        if hasattr(self, "_reframe_kf_add_btn"):
+            self._reframe_kf_add_btn.set_enabled(not busy)
+        if hasattr(self, "_reframe_kf_rm_btn"):
+            self._reframe_kf_rm_btn.set_enabled(not busy)
+        if hasattr(self, "_reframe_busy_overlay"):
+            if busy:
+                self._reframe_busy_overlay.place(relx=0.0, rely=0.0, relwidth=1.0, relheight=1.0)
+                self._reframe_busy_overlay.lift()
+            else:
+                self._reframe_busy_overlay.place_forget()
+
+    def _start_reframe_shimmer(self) -> None:
+        self._stop_reframe_shimmer()
+        self._reframe_shimmer_phase = 0.0
+        self._tick_reframe_shimmer()
+
+    def _tick_reframe_shimmer(self) -> None:
+        if not self._reframe_running:
+            self._reframe_shimmer_after_id = None
+            return
+        self._reframe_shimmer_phase = (self._reframe_shimmer_phase + 0.06) % 1.0
+        if hasattr(self, "timeline_view"):
+            self.timeline_view.set_shimmer_phase(self._reframe_shimmer_phase)
+        self._reframe_shimmer_after_id = self.root.after(70, self._tick_reframe_shimmer)
+
+    def _stop_reframe_shimmer(self) -> None:
+        if self._reframe_shimmer_after_id is not None:
+            try:
+                self.root.after_cancel(self._reframe_shimmer_after_id)
+            except Exception:
+                pass
+            self._reframe_shimmer_after_id = None
 
     def _set_storyline_progress(self, message: str, fraction: float | None = None, color: str | None = None) -> None:
         self._storyline_progress_var.set(message)
@@ -3643,6 +3710,11 @@ class OSVAgentEditApp:
             if has_360_included:
                 self._build_group_edls_running = True
                 self._active_group_edl_id = group_id
+                self._reframe_running = True
+                self._reframing_group_id = group_id
+                self._reframing_segment_id = None
+                self._set_reframe_controls_busy(True)
+                self._start_reframe_shimmer()
                 self._update_storyline_buttons()
                 target_doc.raw["status"] = "reframing"
                 msg = f"Reframing 360° sections for {group_id} (Stab=smooth-horizon)…"
@@ -3717,6 +3789,11 @@ class OSVAgentEditApp:
 
         self._build_group_edls_running = True
         self._active_group_edl_id = group_id
+        self._reframe_running = True
+        self._reframing_group_id = group_id
+        self._reframing_segment_id = None
+        self._set_reframe_controls_busy(True)
+        self._start_reframe_shimmer()
         self._update_storyline_buttons()
         if isinstance(target_doc.raw, dict):
             target_doc.raw["status"] = "reframing"
@@ -3771,6 +3848,11 @@ class OSVAgentEditApp:
 
         self._build_group_edls_running = True
         self._active_group_edl_id = group_id
+        self._reframe_running = True
+        self._reframing_group_id = group_id
+        self._reframing_segment_id = seg.id
+        self._set_reframe_controls_busy(True)
+        self._start_reframe_shimmer()
         self._update_storyline_buttons()
         if isinstance(target_doc.raw, dict):
             target_doc.raw["status"] = "reframing"
@@ -3810,6 +3892,18 @@ class OSVAgentEditApp:
                 if not self._analysis_stop:
                     self.root.after(0, lambda m=msg: (self._groups_progress_var.set(m), self._global_status_var.set(m)))
 
+            def _on_section_started(gid: str, seg: EDLSegment) -> None:
+                _debug_log(f"[ReframeWorker:start] group_id={gid!r} seg={seg.id}")
+                if not self._analysis_stop:
+                    self.root.after(
+                        0,
+                        lambda g=gid, sid=seg.id: (
+                            setattr(self, "_reframing_group_id", g),
+                            setattr(self, "_reframing_segment_id", sid),
+                            self._draw_timeline(),
+                        ),
+                    )
+
             def _on_section_reframed(
                 gid: str,
                 seg: EDLSegment,
@@ -3837,6 +3931,7 @@ class OSVAgentEditApp:
                 dll_path=self.renderer.dll_path,
                 only_segment_id=only_segment_id,
                 on_progress=_on_progress,
+                on_section_started=_on_section_started,
                 on_section_reframed=_on_section_reframed,
                 log_fn=_debug_log,
             )
@@ -3878,8 +3973,7 @@ class OSVAgentEditApp:
         self.fov_var.set(seg.fov)
         self.stab_var.set(seg.stab)
         self._updating_controls = False
-        note = str((seg.raw or {}).get("reframe_note") or "").strip() if isinstance(seg.raw, dict) else ""
-        self._llm_preview_issue = f"REFRAMED · {seg.id} ({len(seg.keyframes)} KF): {note}" if note else f"REFRAMED · {seg.id} ({len(seg.keyframes)} KF)"
+        self._llm_preview_issue = ""
         if not self.player.is_playing:
             self.playhead_sec = project.start_time_for(edl_idx, sec_idx) + seg.duration_sec * 0.5
             self._schedule_render(immediate=True)
@@ -3900,6 +3994,11 @@ class OSVAgentEditApp:
         _debug_log(f"[ReframeFinish] group_id={group_id!r} error={error!r} summary={summary}")
         self._build_group_edls_running = False
         self._active_group_edl_id = None
+        self._reframe_running = False
+        self._reframing_group_id = None
+        self._reframing_segment_id = None
+        self._stop_reframe_shimmer()
+        self._set_reframe_controls_busy(False)
         self._update_storyline_buttons()
         if self.project is not project:
             return
@@ -4352,7 +4451,7 @@ class OSVAgentEditApp:
 
     def _on_reframe_changed(self) -> None:
         cur = self._current_segment()
-        if not cur or self._analyzing_sources or self._llm_edl_running or self._storyline_running:
+        if not cur or self._analyzing_sources or self._llm_edl_running or self._storyline_running or self._reframe_running:
             return
         doc, seg = cur
         yaw, pitch, fov = float(self.yaw_var.get()), float(self.pitch_var.get()), float(self.fov_var.get())
@@ -4373,10 +4472,12 @@ class OSVAgentEditApp:
             selected_edl_idx=self.selected_edl_idx,
             selected_sec_idx=self.selected_sec_idx,
             playhead_sec=self.playhead_sec,
+            reframing_group_id=self._reframing_group_id,
+            reframing_segment_id=self._reframing_segment_id,
         )
 
     def _on_timeline_select_edl(self, edl_idx: int) -> None:
-        if self._analyzing_sources or self._llm_edl_running or self._storyline_running or not (0 <= edl_idx < len(self.project.edls)):
+        if self._analyzing_sources or self._llm_edl_running or self._storyline_running or self._reframe_running or not (0 <= edl_idx < len(self.project.edls)):
             return
         self.selected_edl_idx = edl_idx
         self.selected_sec_idx = -1
@@ -4386,7 +4487,7 @@ class OSVAgentEditApp:
         self._update_storyline_buttons()
 
     def _on_timeline_select_section(self, edl_idx: int, sec_idx: int, seek_sec: float | None = None) -> None:
-        if self._analyzing_sources or self._llm_edl_running or self._storyline_running:
+        if self._analyzing_sources or self._llm_edl_running or self._storyline_running or self._reframe_running:
             return
         if seek_sec is None and (edl_idx, sec_idx) == (self.selected_edl_idx, self.selected_sec_idx):
             self.selected_sec_idx = -1
@@ -4497,7 +4598,14 @@ class OSVAgentEditApp:
                 pass
 
     def _toggle_section_included(self, edl_idx: int, sec_idx: int) -> None:
-        if self._analyzing_sources or self._llm_edl_running or self._storyline_running or self._storyline_groups_running or self._build_group_edls_running:
+        if (
+            self._analyzing_sources
+            or self._llm_edl_running
+            or self._storyline_running
+            or self._storyline_groups_running
+            or self._build_group_edls_running
+            or self._reframe_running
+        ):
             return
         if not (0 <= edl_idx < len(self.project.edls)):
             return
@@ -4515,6 +4623,9 @@ class OSVAgentEditApp:
             doc.raw["included_count"] = sum(
                 1 for s in doc.segments if not (isinstance(s.raw, dict) and s.raw.get("included") is False)
             )
+        if new_included and (edl_idx, sec_idx) == (self.selected_edl_idx, self.selected_sec_idx):
+            self._llm_preview_issue = ""
+            self._redraw_preview_canvas()
         self._rebuild_storyboard_tree()
         self._draw_timeline()
         if self.project.path is not None:

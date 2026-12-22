@@ -345,6 +345,7 @@ def reframe_group_edl(
     dll_path: str | None = None,
     only_segment_id: str | None = None,
     on_progress: Callable[[str], None] | None = None,
+    on_section_started: Callable[[str, EDLSegment], None] | None = None,
     on_section_reframed: Callable[[str, EDLSegment, list[Path], Path | None], None] | None = None,
     log_fn: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
@@ -437,6 +438,8 @@ def reframe_group_edl(
         for pos, (idx, seg) in enumerate(target_segments, start=1):
             msg = f"Reframing {group_id} ({pos}/{len(target_segments)}): {seg.id} ({seg.clip_id} {seg.in_sec:.1f}–{seg.out_sec:.1f}s)…"
             _log(f"[Reframe] {msg}")
+            if on_section_started:
+                on_section_started(group_id, seg)
             if on_progress:
                 on_progress(msg)
 
