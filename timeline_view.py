@@ -19,6 +19,15 @@ PAD_X = 18
 TOP_CARD_WIDTH = 372
 TOP_CARD_HEIGHT = 104
 TOP_CARD_GAP = 10
+TOP_RULER_HEIGHT = 24
+MIN_TOP_CARD_WIDTH = 28
+TOP_ZOOM_LEVELS: tuple[tuple[str, float, float], ...] = (
+    ("1s", 1.0, 96.0),    # 96.0 px/s
+    ("5s", 5.0, 96.0),    # 19.2 px/s
+    ("15s", 15.0, 96.0),  # 6.4 px/s (default)
+    ("30s", 30.0, 96.0),  # 3.2 px/s
+    ("1m", 60.0, 96.0),   # 1.6 px/s
+)
 TOP_EDGE_BTN_W = 20
 TOP_REMOVE_BTN_SIZE = 20
 TOP_THUMB_SIZE = (76, 44)
@@ -34,6 +43,18 @@ SEC_THUMB_GAP = 6
 SEC_ICON_BTN_SIZE = 20
 EXCLUDED_COLLAPSE_THRESHOLD = 4
 EXCLUDED_COLLAPSED_CARD_WIDTH = 168
+
+
+def _format_ruler_time(sec: float) -> str:
+    total = max(0, int(round(float(sec))))
+    if total < 60:
+        return f"{total}s"
+    if total < 3600:
+        m, s = divmod(total, 60)
+        return f"{m}:{s:02d}"
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}"
 
 
 def _compute_section_buckets(segments: list[EDLSegment]) -> list[tuple[int, int, tuple[float, ...]]]:
@@ -122,6 +143,9 @@ class DualTrackTimeline(tk.Frame):
         self._drag_edl_start_x = 0.0
         self._drag_edl_moved = False
         self._drop_insert_idx: int | None = None
+        self._top_zoom_idx: int = 2  # default: "15s" (15s, 30s, 45s, 1:00...)
+        self._zoom_btns: list[tk.Label] = []
+        self._scrubbing_top_ruler: bool = False
 
         # Bottom track geometry, icon toggle hitbox & async section thumbnail cache
         self._bot_boxes: list[tuple[float, float, int, float, float]] = []  # (x0, x1, sec_idx, start_in_edl, end_in_edl)
@@ -147,7 +171,34 @@ class DualTrackTimeline(tk.Frame):
             fg=M3["on_surface_dim"],
             font=("Segoe UI", 7, "bold"),
         ).pack(side=tk.LEFT)
-        self._top_hint_var = tk.StringVar(value="Click group to view EDL sections  ·  Drag to reorder")
+
+        zoom_bar = tk.Frame(top_hdr, bg=M3["surface_low"])
+        zoom_bar.pack(side=tk.LEFT, padx=(12, 0))
+        tk.Label(
+            zoom_bar,
+            text="Zoom:",
+            bg=M3["surface_low"],
+            fg=M3["on_surface_dim"],
+            font=("Segoe UI", 7),
+        ).pack(side=tk.LEFT, padx=(0, 4))
+        self._zoom_btns.clear()
+        for z_idx, (z_lbl, _t_sec, _t_px) in enumerate(TOP_ZOOM_LEVELS):
+            active = z_idx == self._top_zoom_idx
+            btn = tk.Label(
+                zoom_bar,
+                text=z_lbl,
+                bg=M3["primary_container"] if active else M3["surface_container"],
+                fg=M3["primary"] if active else M3["on_surface_muted"],
+                font=("Segoe UI", 7, "bold"),
+                padx=6,
+                pady=1,
+                cursor="hand2",
+            )
+            btn.pack(side=tk.LEFT, padx=1)
+            btn.bind("<Button-1>", lambda _e, i=z_idx: self._set_top_zoom(i))
+            self._zoom_btns.append(btn)
+
+        self._top_hint_var = tk.StringVar(value="Drag time scale to scrub  ·  Click/drag group to select or reorder")
         tk.Label(
             top_hdr,
             textvariable=self._top_hint_var,
@@ -156,7 +207,13 @@ class DualTrackTimeline(tk.Frame):
             font=("Segoe UI", 7),
         ).pack(side=tk.RIGHT)
 
-        self._top_canvas = tk.Canvas(self, height=TOP_CARD_HEIGHT + 10, bg=M3["surface"], highlightthickness=0, bd=0)
+        self._top_canvas = tk.Canvas(
+            self,
+            height=TOP_RULER_HEIGHT + TOP_CARD_HEIGHT + 14,
+            bg=M3["surface"],
+            highlightthickness=0,
+            bd=0,
+        )
         self._top_scroll = ttk.Scrollbar(
             self,
             orient=tk.HORIZONTAL,
@@ -272,8 +329,28 @@ class DualTrackTimeline(tk.Frame):
         return 0.0
 
     # ==================================================================
-    # TOP TRACK — Clip Overview
+    # TOP TRACK — Time-Scaled Storyline Groups + Ruler + Playhead
     # ==================================================================
+    def _top_px_per_sec(self) -> float:
+        _lbl, tick_sec, tick_px = TOP_ZOOM_LEVELS[self._top_zoom_idx]
+        return tick_px / tick_sec
+
+    def _set_top_zoom(self, zoom_idx: int) -> None:
+        idx = max(0, min(len(TOP_ZOOM_LEVELS) - 1, int(zoom_idx)))
+        if idx == self._top_zoom_idx:
+            return
+        self._top_zoom_idx = idx
+        self._update_zoom_buttons()
+        self._draw_top()
+
+    def _update_zoom_buttons(self) -> None:
+        for idx, btn in enumerate(self._zoom_btns):
+            active = idx == self._top_zoom_idx
+            btn.configure(
+                bg=M3["primary_container"] if active else M3["surface_container"],
+                fg=M3["primary"] if active else M3["on_surface_muted"],
+            )
+
     def _draw_top(self) -> None:
         c = self._top_canvas
         c.delete("all")
@@ -284,29 +361,76 @@ class DualTrackTimeline(tk.Frame):
         w, h = max(1, c.winfo_width()), max(1, c.winfo_height())
 
         proj = self._get_project()
+        _lbl, tick_sec, tick_px = TOP_ZOOM_LEVELS[self._top_zoom_idx]
+        px_per_sec = tick_px / tick_sec
+
+        # Ruler background strip
+        total_dur = sum(max(0.0, doc.total_duration_sec) for doc in proj.edls)
+        card_spans: list[tuple[float, float, float, int, EDLDocument]] = []
+        cursor_x = float(PAD_X)
+        cursor_sec = 0.0
+        for edl_idx, doc in enumerate(proj.edls):
+            dur = max(0.0, doc.total_duration_sec)
+            if dur <= 0.0:
+                raw_doc = doc.raw if isinstance(doc.raw, dict) else {}
+                est = float(raw_doc.get("estimated_duration_sec") or 0.0)
+                vis_w = max(MIN_TOP_CARD_WIDTH, est * px_per_sec)
+            else:
+                vis_w = max(MIN_TOP_CARD_WIDTH, dur * px_per_sec)
+            x0 = cursor_x
+            x1 = x0 + vis_w
+            card_spans.append((x0, x1, dur, edl_idx, doc))
+            cursor_x = x1
+            cursor_sec += dur
+
+        min_ruler_sec = max(total_dur, (max(w, 1) - PAD_X * 2) / max(1e-6, px_per_sec))
+        content_w = max(w, int(cursor_x + PAD_X), int(PAD_X * 2 + min_ruler_sec * px_per_sec))
+        c.configure(scrollregion=(0, 0, content_w, h))
+
+        # Draw top time-scale ruler
+        c.create_rectangle(0, 0, content_w, TOP_RULER_HEIGHT, fill=M3["surface_low"], outline="")
+        c.create_line(0, TOP_RULER_HEIGHT, content_w, TOP_RULER_HEIGHT, fill=M3["outline_variant"], width=1)
+        max_tick_sec = (content_w - PAD_X) / max(1e-6, px_per_sec)
+        minor_div = 5 if tick_sec in (5.0, 15.0) else (6 if tick_sec == 60.0 else (3 if tick_sec == 30.0 else 2))
+        minor_step = tick_sec / minor_div
+        tick_idx = 0
+        while True:
+            t_major = tick_idx * tick_sec
+            if t_major > max_tick_sec + 1e-6:
+                break
+            tx = PAD_X + t_major * px_per_sec
+            c.create_line(tx, TOP_RULER_HEIGHT - 8, tx, TOP_RULER_HEIGHT, fill=M3["outline"], width=1)
+            c.create_text(
+                tx + 3, TOP_RULER_HEIGHT - 10,
+                text=_format_ruler_time(t_major),
+                anchor=tk.SW,
+                fill=M3["on_surface_muted"],
+                font=("Segoe UI", 7),
+            )
+            for m in range(1, minor_div):
+                t_min = t_major + m * minor_step
+                if t_min > max_tick_sec + 1e-6:
+                    break
+                mx = PAD_X + t_min * px_per_sec
+                c.create_line(mx, TOP_RULER_HEIGHT - 4, mx, TOP_RULER_HEIGHT, fill=M3["outline_variant"], width=1)
+            tick_idx += 1
+
         if not proj.edls:
-            c.configure(scrollregion=(0, 0, w, h))
             c.create_text(
                 w // 2,
-                h // 2,
+                TOP_RULER_HEIGHT + (h - TOP_RULER_HEIGHT) // 2,
                 text="Timeline locked while analysis runs…" if self._blocked else "No groups on timeline yet.",
                 fill=M3["on_surface_muted"] if self._blocked else M3["on_surface_dim"],
                 font=FONTS["caption"],
             )
             return
 
-        content_w = max(
-            w,
-            PAD_X * 2 + len(proj.edls) * TOP_CARD_WIDTH + max(0, len(proj.edls) - 1) * TOP_CARD_GAP,
-        )
-        c.configure(scrollregion=(0, 0, content_w, h))
-        y0 = (h - TOP_CARD_HEIGHT) // 2
+        y0 = TOP_RULER_HEIGHT + 6
         y1 = y0 + TOP_CARD_HEIGHT
         total_edls = len(proj.edls)
 
-        for edl_idx, doc in enumerate(proj.edls):
-            x0 = PAD_X + edl_idx * (TOP_CARD_WIDTH + TOP_CARD_GAP)
-            x1 = x0 + TOP_CARD_WIDTH
+        for x0, x1, _dur, edl_idx, doc in card_spans:
+            card_w = x1 - x0
             self._top_boxes.append((x0, x1, edl_idx))
 
             color = TIMELINE_PALETTES[edl_idx % len(TIMELINE_PALETTES)][0]
@@ -332,170 +456,189 @@ class DualTrackTimeline(tk.Frame):
             is_dragging = self._drag_edl_moved and edl_idx == self._drag_edl_idx
             fill = M3["surface_highest"] if is_dragging else M3["surface_low"]
             outline = M3["primary"] if is_sel else M3["outline_variant"]
+            draw_x1 = max(x0 + 4, x1 - 1)
             c.create_rectangle(
-                x0, y0, x1, y1,
+                x0, y0, draw_x1, y1,
                 fill=fill,
                 outline=outline,
                 width=2 if is_sel else 1,
             )
-            c.create_rectangle(x0 + 1, y0 + 1, x1 - 1, y0 + 3, fill=color, outline=color)
+            c.create_rectangle(x0 + 1, y0 + 1, max(x0 + 2, draw_x1 - 1), y0 + 3, fill=color, outline=color)
 
-            # Edge reorder buttons (left & right) and top-right remove button using Bootstrap 5 icons
-            inner_x0 = x0 + TOP_EDGE_BTN_W + 6
-            inner_x1 = x1 - TOP_EDGE_BTN_W - 6
+            show_arrows = card_w >= 140
+            show_remove = card_w >= 52
+            inner_x0 = x0 + (TOP_EDGE_BTN_W + 6 if show_arrows else 6)
+            inner_x1 = draw_x1 - (TOP_EDGE_BTN_W + 6 if show_arrows else (TOP_REMOVE_BTN_SIZE + 6 if show_remove else 6))
             arrow_y0 = y0 + TOP_REMOVE_BTN_SIZE + 9
             arrow_y1 = y1 - 3
 
-            # Left edge: move before previous group
-            can_left = (not self._blocked) and (edl_idx > 0)
-            lx0, lx1 = x0 + 2, x0 + TOP_EDGE_BTN_W + 1
-            left_hovered = can_left and self._hovered_top_btn == ("left", edl_idx)
-            c.create_rectangle(
-                lx0, arrow_y0, lx1, arrow_y1,
-                fill=M3["surface_highest"] if left_hovered else M3["surface_container"],
-                outline=M3["primary"] if left_hovered else M3["outline_variant"],
-                width=1,
-            )
-            left_color = M3["primary"] if left_hovered else (M3["on_surface"] if can_left else M3["outline_variant"])
-            left_icon = self._icon_cache.get("chevron-left", size=12, color=left_color)
-            c.create_image((lx0 + lx1) / 2, (arrow_y0 + arrow_y1) / 2, image=left_icon, anchor=tk.CENTER)
-            self._top_move_left_btns.append((lx0, arrow_y0, lx1, arrow_y1, edl_idx))
+            if show_arrows:
+                # Left edge: move before previous group
+                can_left = (not self._blocked) and (edl_idx > 0)
+                lx0, lx1 = x0 + 2, x0 + TOP_EDGE_BTN_W + 1
+                left_hovered = can_left and self._hovered_top_btn == ("left", edl_idx)
+                c.create_rectangle(
+                    lx0, arrow_y0, lx1, arrow_y1,
+                    fill=M3["surface_highest"] if left_hovered else M3["surface_container"],
+                    outline=M3["primary"] if left_hovered else M3["outline_variant"],
+                    width=1,
+                )
+                left_color = M3["primary"] if left_hovered else (M3["on_surface"] if can_left else M3["outline_variant"])
+                left_icon = self._icon_cache.get("chevron-left", size=12, color=left_color)
+                c.create_image((lx0 + lx1) / 2, (arrow_y0 + arrow_y1) / 2, image=left_icon, anchor=tk.CENTER)
+                self._top_move_left_btns.append((lx0, arrow_y0, lx1, arrow_y1, edl_idx))
 
-            # Right edge: move after next group
-            can_right = (not self._blocked) and (edl_idx < total_edls - 1)
-            rx0, rx1 = x1 - TOP_EDGE_BTN_W - 1, x1 - 2
-            right_hovered = can_right and self._hovered_top_btn == ("right", edl_idx)
-            c.create_rectangle(
-                rx0, arrow_y0, rx1, arrow_y1,
-                fill=M3["surface_highest"] if right_hovered else M3["surface_container"],
-                outline=M3["primary"] if right_hovered else M3["outline_variant"],
-                width=1,
-            )
-            right_color = M3["primary"] if right_hovered else (M3["on_surface"] if can_right else M3["outline_variant"])
-            right_icon = self._icon_cache.get("chevron-right", size=12, color=right_color)
-            c.create_image((rx0 + rx1) / 2, (arrow_y0 + arrow_y1) / 2, image=right_icon, anchor=tk.CENTER)
-            self._top_move_right_btns.append((rx0, arrow_y0, rx1, arrow_y1, edl_idx))
+                # Right edge: move after next group
+                can_right = (not self._blocked) and (edl_idx < total_edls - 1)
+                rx0, rx1 = draw_x1 - TOP_EDGE_BTN_W - 1, draw_x1 - 2
+                right_hovered = can_right and self._hovered_top_btn == ("right", edl_idx)
+                c.create_rectangle(
+                    rx0, arrow_y0, rx1, arrow_y1,
+                    fill=M3["surface_highest"] if right_hovered else M3["surface_container"],
+                    outline=M3["primary"] if right_hovered else M3["outline_variant"],
+                    width=1,
+                )
+                right_color = M3["primary"] if right_hovered else (M3["on_surface"] if can_right else M3["outline_variant"])
+                right_icon = self._icon_cache.get("chevron-right", size=12, color=right_color)
+                c.create_image((rx0 + rx1) / 2, (arrow_y0 + arrow_y1) / 2, image=right_icon, anchor=tk.CENTER)
+                self._top_move_right_btns.append((rx0, arrow_y0, rx1, arrow_y1, edl_idx))
 
-            # Top-right corner: remove group from timeline
-            can_remove = (not self._blocked) and (self._on_remove_edl is not None)
-            rm_x0 = x1 - TOP_REMOVE_BTN_SIZE - 3
-            rm_y0 = y0 + 5
-            rm_x1 = x1 - 3
-            rm_y1 = rm_y0 + TOP_REMOVE_BTN_SIZE
-            rm_hovered = can_remove and self._hovered_top_btn == ("remove", edl_idx)
-            c.create_rectangle(
-                rm_x0, rm_y0, rm_x1, rm_y1,
-                fill=M3["error_container"] if rm_hovered else M3["surface_container"],
-                outline=M3["error"] if rm_hovered else M3["outline_variant"],
-                width=1,
-            )
-            rm_color = M3["error"] if rm_hovered else (M3["on_surface_muted"] if can_remove else M3["outline_variant"])
-            rm_icon = self._icon_cache.get("x-lg", size=10, color=rm_color)
-            c.create_image((rm_x0 + rm_x1) / 2, (rm_y0 + rm_y1) / 2, image=rm_icon, anchor=tk.CENTER)
-            self._top_remove_btns.append((rm_x0, rm_y0, rm_x1, rm_y1, edl_idx))
+            if show_remove:
+                # Top-right corner: remove group from timeline
+                can_remove = (not self._blocked) and (self._on_remove_edl is not None)
+                rm_x0 = draw_x1 - TOP_REMOVE_BTN_SIZE - 3
+                rm_y0 = y0 + 5
+                rm_x1 = draw_x1 - 3
+                rm_y1 = rm_y0 + TOP_REMOVE_BTN_SIZE
+                rm_hovered = can_remove and self._hovered_top_btn == ("remove", edl_idx)
+                c.create_rectangle(
+                    rm_x0, rm_y0, rm_x1, rm_y1,
+                    fill=M3["error_container"] if rm_hovered else M3["surface_container"],
+                    outline=M3["error"] if rm_hovered else M3["outline_variant"],
+                    width=1,
+                )
+                rm_color = M3["error"] if rm_hovered else (M3["on_surface_muted"] if can_remove else M3["outline_variant"])
+                rm_icon = self._icon_cache.get("x-lg", size=10, color=rm_color)
+                c.create_image((rm_x0 + rm_x1) / 2, (rm_y0 + rm_y1) / 2, image=rm_icon, anchor=tk.CENTER)
+                self._top_remove_btns.append((rm_x0, rm_y0, rm_x1, rm_y1, edl_idx))
 
+            avail_w = max(0.0, inner_x1 - inner_x0)
+            show_thumb = card_w >= 170
             label = doc.name or (doc.path.stem if doc.path else f"Group {edl_idx + 1}")
-            if len(label) > 30:
-                label = f"{label[:27]}…"
-            text_x = inner_x0 + TOP_THUMB_SIZE[0] + 8
+            text_x = inner_x0 + (TOP_THUMB_SIZE[0] + 8 if show_thumb else 0)
             first_source = next((seg.source_path for seg in doc.segments if seg.source_path), "")
             if not first_source:
                 first_source = str(raw_doc.get("source_path") or "")
-            thumbnail = self._get_thumbnail(first_source) if first_source else None
-            if thumbnail is None:
-                thumb_x0, thumb_y0 = inner_x0, y0 + 9
-                thumb_x1, thumb_y1 = thumb_x0 + TOP_THUMB_SIZE[0], thumb_y0 + TOP_THUMB_SIZE[1]
-                c.create_rectangle(thumb_x0, thumb_y0, thumb_x1, thumb_y1, fill=M3["surface_highest"], outline=M3["outline_variant"])
-                media_label = "GRP" if doc.schema_kind == "storyline_group_edl" else (Path(first_source).suffix.upper().lstrip(".") if first_source else "EDL")
-                c.create_text((thumb_x0 + thumb_x1) / 2, (thumb_y0 + thumb_y1) / 2, text=media_label or "MEDIA", fill=M3["on_surface_muted"], font=FONTS["caption"])
-            else:
-                photo = self._top_photo_cache.get(first_source.lower())
-                if photo is None:
-                    fitted = thumbnail.convert("RGB").resize(TOP_THUMB_SIZE, Image.Resampling.BILINEAR)
-                    photo = ImageTk.PhotoImage(fitted, master=c)
-                    self._top_photo_cache[first_source.lower()] = photo
-                c.create_image(inner_x0, y0 + 9, image=photo, anchor=tk.NW)
 
-            inc_n = sum(1 for s in doc.segments if not (isinstance(s.raw, dict) and s.raw.get("included") is False))
-            tot_n = len(doc.segments)
-            if is_draft:
-                role = str(sl_meta.get("story_role") or "clip").upper()
-                est_dur = float(raw_doc.get("estimated_duration_sec") or 0.0)
-                if sl_status == "generating_edl":
-                    subtitle = f"{role} · Generating…"
-                elif sl_status == "error":
-                    subtitle = f"{role} · EDL error"
+            if show_thumb:
+                thumbnail = self._get_thumbnail(first_source) if first_source else None
+                if thumbnail is None:
+                    thumb_x0, thumb_y0 = inner_x0, y0 + 9
+                    thumb_x1, thumb_y1 = thumb_x0 + TOP_THUMB_SIZE[0], thumb_y0 + TOP_THUMB_SIZE[1]
+                    c.create_rectangle(thumb_x0, thumb_y0, thumb_x1, thumb_y1, fill=M3["surface_highest"], outline=M3["outline_variant"])
+                    media_label = "GRP" if doc.schema_kind == "storyline_group_edl" else (Path(first_source).suffix.upper().lstrip(".") if first_source else "EDL")
+                    c.create_text((thumb_x0 + thumb_x1) / 2, (thumb_y0 + thumb_y1) / 2, text=media_label or "MEDIA", fill=M3["on_surface_muted"], font=FONTS["caption"])
                 else:
-                    subtitle = f"{role} · Draft (~{est_dur:.0f}s)"
-            elif is_group_judging:
-                if tot_n == 0:
-                    subtitle = "Judging sections…"
+                    photo = self._top_photo_cache.get(first_source.lower())
+                    if photo is None:
+                        fitted = thumbnail.convert("RGB").resize(TOP_THUMB_SIZE, Image.Resampling.BILINEAR)
+                        photo = ImageTk.PhotoImage(fitted, master=c)
+                        self._top_photo_cache[first_source.lower()] = photo
+                    c.create_image(inner_x0, y0 + 9, image=photo, anchor=tk.NW)
+
+            if card_w >= 64:
+                inc_n = sum(1 for s in doc.segments if not (isinstance(s.raw, dict) and s.raw.get("included") is False))
+                tot_n = len(doc.segments)
+                if is_draft:
+                    role = str(sl_meta.get("story_role") or "clip").upper()
+                    est_dur = float(raw_doc.get("estimated_duration_sec") or 0.0)
+                    if sl_status == "generating_edl":
+                        subtitle = f"{role} · Generating…"
+                    elif sl_status == "error":
+                        subtitle = f"{role} · EDL error"
+                    else:
+                        subtitle = f"{role} · Draft (~{est_dur:.0f}s)"
+                elif is_group_judging:
+                    subtitle = "Judging sections…" if tot_n == 0 else f"{doc.total_duration_sec:.1f}s · {inc_n}/{tot_n} kept…"
+                elif is_group_error:
+                    subtitle = f"{doc.total_duration_sec:.1f}s · {inc_n}/{tot_n} kept · Error"
+                elif doc.schema_kind == "storyline_group_edl":
+                    subtitle = f"{doc.total_duration_sec:.1f}s · {inc_n}/{tot_n} kept"
                 else:
-                    subtitle = f"{doc.total_duration_sec:.1f}s · {inc_n}/{tot_n} kept…"
-            elif is_group_error:
-                subtitle = f"{doc.total_duration_sec:.1f}s · {inc_n}/{tot_n} kept · Error"
-            elif doc.schema_kind == "storyline_group_edl":
-                subtitle = f"{doc.total_duration_sec:.1f}s · {inc_n}/{tot_n} kept"
-            else:
-                subtitle = f"{doc.total_duration_sec:.1f}s · {tot_n} section(s)"
+                    subtitle = f"{doc.total_duration_sec:.1f}s · {tot_n} section(s)"
 
-            c.create_text(
-                text_x, y0 + 18,
-                text=label,
-                anchor=tk.W,
-                fill=M3["on_surface"],
-                font=FONTS["label"],
-            )
-            c.create_text(
-                text_x, y0 + 38,
-                text=subtitle,
-                anchor=tk.W,
-                fill=M3["warning"] if is_group_judging else (M3["error"] if is_group_error else M3["on_surface_muted"]),
-                font=FONTS["mono_sm"],
-            )
+                text_avail = max(24.0, (draw_x1 - (TOP_REMOVE_BTN_SIZE + 8 if show_remove else 6)) - text_x)
+                max_chars = max(4, int(text_avail / 6.2))
+                disp_label = label if len(label) <= max_chars else f"{label[:max(1, max_chars - 1)]}…"
+                c.create_text(
+                    text_x, y0 + 18,
+                    text=disp_label,
+                    anchor=tk.W,
+                    fill=M3["on_surface"],
+                    font=FONTS["label"],
+                )
+                sub_chars = max(4, int(text_avail / 5.6))
+                disp_sub = subtitle if len(subtitle) <= sub_chars else f"{subtitle[:max(1, sub_chars - 1)]}…"
+                c.create_text(
+                    text_x, y0 + 38,
+                    text=disp_sub,
+                    anchor=tk.W,
+                    fill=M3["warning"] if is_group_judging else (M3["error"] if is_group_error else M3["on_surface_muted"]),
+                    font=FONTS["mono_sm"],
+                )
 
-            # Group clips list
-            raw_clips = raw_doc.get("clips")
-            clip_names: list[str] = []
-            if isinstance(raw_clips, list):
-                for ce in raw_clips:
-                    if isinstance(ce, dict):
-                        cname = str(ce.get("clip_id") or ce.get("filename") or "").strip()
+            if avail_w >= 110:
+                # Group clips list
+                raw_clips = raw_doc.get("clips")
+                clip_names: list[str] = []
+                if isinstance(raw_clips, list):
+                    for ce in raw_clips:
+                        if isinstance(ce, dict):
+                            cname = str(ce.get("clip_id") or ce.get("filename") or "").strip()
+                            if cname and cname not in clip_names:
+                                clip_names.append(cname)
+                        elif isinstance(ce, str) and ce.strip() and ce.strip() not in clip_names:
+                            clip_names.append(ce.strip())
+                if not clip_names:
+                    for seg in doc.segments:
+                        cname = str(seg.clip_id or (Path(seg.source_path).stem if seg.source_path else "")).strip()
                         if cname and cname not in clip_names:
                             clip_names.append(cname)
-                    elif isinstance(ce, str) and ce.strip() and ce.strip() not in clip_names:
-                        clip_names.append(ce.strip())
-            if not clip_names:
-                for seg in doc.segments:
-                    cname = str(seg.clip_id or (Path(seg.source_path).stem if seg.source_path else "")).strip()
-                    if cname and cname not in clip_names:
-                        clip_names.append(cname)
-            clips_text = f"Clips ({len(clip_names)}): {', '.join(clip_names)}" if clip_names else "Clips: (none)"
-            if len(clips_text) > 50:
-                clips_text = clips_text[:47] + "…"
-            c.create_text(
-                inner_x0, y0 + 61,
-                text=clips_text,
-                anchor=tk.W,
-                fill=M3["primary"],
-                font=("Segoe UI", 7, "bold"),
-            )
+                clips_text = f"Clips ({len(clip_names)}): {', '.join(clip_names)}" if clip_names else "Clips: (none)"
+                clip_chars = max(8, int(avail_w / 5.6))
+                if len(clips_text) > clip_chars:
+                    clips_text = clips_text[:max(1, clip_chars - 1)] + "…"
+                c.create_text(
+                    inner_x0, y0 + 61,
+                    text=clips_text,
+                    anchor=tk.W,
+                    fill=M3["primary"],
+                    font=("Segoe UI", 7, "bold"),
+                )
 
-            # Group analysis / storyline text
-            analysis_text = str(raw_doc.get("storyline") or "").strip().replace("\n", " ")
-            if not analysis_text:
-                analysis_text = "Drafting group analysis…" if is_group_judging else "No group analysis yet."
-            if len(analysis_text) > 100:
-                analysis_text = analysis_text[:97] + "…"
-            c.create_text(
-                inner_x0, y0 + 73,
-                text=analysis_text,
-                anchor=tk.NW,
-                fill=M3["on_surface_muted"],
-                font=("Segoe UI", 7),
-                width=max(80, inner_x1 - inner_x0),
-                justify=tk.LEFT,
-            )
+                # Group analysis / storyline text
+                analysis_text = str(raw_doc.get("storyline") or "").strip().replace("\n", " ")
+                if not analysis_text:
+                    analysis_text = "Drafting group analysis…" if is_group_judging else "No group analysis yet."
+                an_chars = max(12, int(avail_w / 4.2))
+                if len(analysis_text) > an_chars:
+                    analysis_text = analysis_text[:max(1, an_chars - 1)] + "…"
+                c.create_text(
+                    inner_x0, y0 + 73,
+                    text=analysis_text,
+                    anchor=tk.NW,
+                    fill=M3["on_surface_muted"],
+                    font=("Segoe UI", 7),
+                    width=max(60, int(avail_w)),
+                    justify=tk.LEFT,
+                )
+
+        # Playhead indicator across top ruler and storyline group cards
+        if total_dur > 0:
+            clamped_ph = max(0.0, min(total_dur, float(self._playhead_sec)))
+            ph_x = PAD_X + clamped_ph * px_per_sec
+            c.create_line(ph_x, 2, ph_x, y1 + 4, fill=M3["playhead"], width=2)
+            c.create_polygon(ph_x - 6, 2, ph_x + 6, 2, ph_x, 11, fill=M3["playhead"], outline=M3["playhead"])
 
         # Drop indicator bar while dragging to reorder
         if self._drag_edl_moved and self._drop_insert_idx is not None:
@@ -504,7 +647,7 @@ class DualTrackTimeline(tk.Frame):
                 ix = self._top_boxes[-1][1] + 2
             else:
                 ix = self._top_boxes[self._drop_insert_idx][0]
-            c.create_line(ix, 4, ix, h - 4, fill=M3["primary_hover"], width=3)
+            c.create_line(ix, TOP_RULER_HEIGHT + 2, ix, y1 + 2, fill=M3["primary_hover"], width=3)
 
     def _hit_top_btn(self, x: float, y: float) -> tuple[str, int] | None:
         for bx0, by0, bx1, by1, edl_idx in self._top_remove_btns:
@@ -518,11 +661,26 @@ class DualTrackTimeline(tk.Frame):
                 return ("right", edl_idx)
         return None
 
+    def _seek_top_ruler(self, x: float) -> None:
+        proj = self._get_project()
+        total_dur = sum(max(0.0, doc.total_duration_sec) for doc in proj.edls)
+        if total_dur <= 0:
+            return
+        px_per_sec = self._top_px_per_sec()
+        target_sec = max(0.0, min(total_dur, (x - PAD_X) / max(1e-6, px_per_sec)))
+        self._on_seek(target_sec)
+
     def _on_top_hover(self, event: tk.Event) -> None:
-        if self._blocked or self._drag_edl_moved:
+        if self._blocked or self._drag_edl_moved or self._scrubbing_top_ruler:
             return
         px = self._top_canvas.canvasx(event.x)
         py = self._top_canvas.canvasy(event.y)
+        if py <= TOP_RULER_HEIGHT:
+            if self._hovered_top_btn is not None:
+                self._hovered_top_btn = None
+                self._draw_top()
+            self._top_canvas.configure(cursor="sb_h_double_arrow")
+            return
         hit = self._hit_top_btn(px, py)
         total = len(self._get_project().edls)
         if hit is not None:
@@ -542,7 +700,7 @@ class DualTrackTimeline(tk.Frame):
     def _on_top_leave(self, _event: tk.Event) -> None:
         if self._hovered_top_btn is not None:
             self._hovered_top_btn = None
-            if not self._drag_edl_moved:
+            if not self._drag_edl_moved and not self._scrubbing_top_ruler:
                 self._top_canvas.configure(cursor="arrow")
             self._draw_top()
 
@@ -557,6 +715,14 @@ class DualTrackTimeline(tk.Frame):
             return
         pointer_x = self._top_canvas.canvasx(event.x)
         pointer_y = self._top_canvas.canvasy(event.y)
+
+        # Playhead scrubbing is allowed ONLY on the top time-scale ruler
+        if pointer_y <= TOP_RULER_HEIGHT:
+            self._scrubbing_top_ruler = True
+            self._top_canvas.configure(cursor="sb_h_double_arrow")
+            self._seek_top_ruler(pointer_x)
+            return
+
         btn_hit = self._hit_top_btn(pointer_x, pointer_y)
         if btn_hit is not None:
             kind, edl_idx = btn_hit
@@ -583,9 +749,14 @@ class DualTrackTimeline(tk.Frame):
         self._drop_insert_idx = None
 
     def _on_top_drag(self, event: tk.Event) -> None:
-        if self._blocked or self._drag_edl_idx is None:
+        if self._blocked:
             return
         pointer_x = self._top_canvas.canvasx(event.x)
+        if self._scrubbing_top_ruler:
+            self._seek_top_ruler(pointer_x)
+            return
+        if self._drag_edl_idx is None:
+            return
         if abs(pointer_x - self._drag_edl_start_x) > 8:
             self._drag_edl_moved = True
             self._top_canvas.configure(cursor="fleur")
@@ -602,6 +773,9 @@ class DualTrackTimeline(tk.Frame):
 
     def _on_top_release(self, _event: tk.Event) -> None:
         self._top_canvas.configure(cursor="arrow")
+        if self._scrubbing_top_ruler:
+            self._scrubbing_top_ruler = False
+            return
         if self._blocked or self._drag_edl_idx is None:
             return
         from_idx = self._drag_edl_idx
