@@ -52,6 +52,13 @@ def render_bootstrap_icon(name: str, size: int = 14, color: str = "#e2e2e6") -> 
         # Official bi-plus-lg (viewBox 0 0 16 16)
         _draw_rounded_stroke(draw, [(8.0 * s, 2.0 * s), (8.0 * s, 14.0 * s)], rgba, stroke_w)
         _draw_rounded_stroke(draw, [(2.0 * s, 8.0 * s), (14.0 * s, 8.0 * s)], rgba, stroke_w)
+    elif name == "globe":
+        # Minimal 360° sphere icon: outer circle + single vertical meridian ellipse + equator
+        pad = 1.6 * s
+        gw = max(1, round(1.25 * s))
+        draw.ellipse([pad, pad, 16.0 * s - pad, 16.0 * s - pad], outline=rgba, width=gw)
+        draw.ellipse([5.0 * s, pad, 11.0 * s, 16.0 * s - pad], outline=rgba, width=gw)
+        draw.line([(pad, 8.0 * s), (16.0 * s - pad, 8.0 * s)], fill=rgba, width=gw)
     else:
         raise ValueError(f"Unsupported Bootstrap icon: {name!r}")
 

@@ -608,6 +608,7 @@ class OSVAgentEditApp:
 
         playback_bar = tk.Frame(self._preview_pane, bg=M3["surface"], pady=4)
         playback_bar.pack(fill=tk.X)
+        self._playback_bar = playback_bar
         playback_bar.columnconfigure(0, weight=1, uniform="playback_bar_sides")
         playback_bar.columnconfigure(1, weight=0)
         playback_bar.columnconfigure(2, weight=1, uniform="playback_bar_sides")
@@ -1178,17 +1179,27 @@ class OSVAgentEditApp:
         scale = min(cw / iw, ch / ih)
         self._photo = ImageTk.PhotoImage(self._current_image.resize((max(1, int(iw * scale)), max(1, int(ih * scale))), Image.Resampling.BILINEAR))
         c.create_image(cw // 2, ch // 2, image=self._photo, anchor=tk.CENTER)
+        cur = self._current_segment()
+        is_360 = self._is_seg_360(cur[1]) if cur else False
         if hasattr(self, "_reframe_readout_var"):
-            self._reframe_readout_var.set(f"Yaw {self.yaw_var.get():.0f}°  ·  Pitch {self.pitch_var.get():.0f}°  ·  FOV {self.fov_var.get():.0f}°")
-        if getattr(self, "_preview_dragging", False):
+            if is_360:
+                self._reframe_readout_var.set(f"Yaw {self.yaw_var.get():.0f}°  ·  Pitch {self.pitch_var.get():.0f}°  ·  FOV {self.fov_var.get():.0f}°")
+            else:
+                self._reframe_readout_var.set("")
+        if is_360 and getattr(self, "_preview_dragging", False):
             self._draw_3d_orientation_sphere(c, cw, ch)
         self._draw_llm_preview_issue(c, cw, ch)
+
+    def _is_seg_360(self, seg: EDLSegment | None) -> bool:
+        if seg is None:
+            return False
+        return bool(seg.is_360 or (seg.source_path and Path(seg.source_path).suffix.lower() == ".osv"))
 
     def _on_preview_drag_start(self, event: tk.Event) -> None:
         if self._analyzing_sources or self._llm_edl_running or self._storyline_running or self._reframe_running:
             return
         cur = self._current_segment()
-        if not cur:
+        if not cur or not self._is_seg_360(cur[1]):
             return
         self._preview_dragging = True
         self._preview_drag_start = (float(event.x), float(event.y), float(self.yaw_var.get()), float(self.pitch_var.get()))
@@ -1227,7 +1238,7 @@ class OSVAgentEditApp:
         if self._analyzing_sources or self._llm_edl_running or self._storyline_running or self._reframe_running:
             return
         cur = self._current_segment()
-        if not cur:
+        if not cur or not self._is_seg_360(cur[1]):
             return
         if hasattr(event, "num") and event.num == 4:
             step = -5.0
@@ -1248,16 +1259,20 @@ class OSVAgentEditApp:
     def _draw_3d_orientation_sphere(self, canvas: tk.Canvas, cw: int, ch: int) -> None:
         import math
 
-        cx = cw / 2.0
-        cy = ch / 2.0
-        radius = max(48.0, min(130.0, min(cw, ch) * 0.28))
+        radius = max(36.0, min(72.0, min(cw, ch) * 0.16))
+        margin = 16.0
+        cx = cw - radius - margin
+        cy = radius + margin
         yaw_deg = float(self.yaw_var.get())
         pitch_deg = float(self.pitch_var.get())
         fov_deg = float(self.fov_var.get())
-        yaw_r = math.radians(yaw_deg)
-        pitch_r = math.radians(pitch_deg)
+        # Reverse both rotation directions relative to camera drag viewpoint
+        yaw_r = math.radians(-yaw_deg)
+        pitch_r = math.radians(-pitch_deg)
         cos_y, sin_y = math.cos(yaw_r), math.sin(yaw_r)
         cos_p, sin_p = math.cos(pitch_r), math.sin(pitch_r)
+        line_color = "#ffffff"
+        line_width = 3
 
         def project(lat_deg: float, lon_deg: float) -> tuple[float, float, float]:
             lat = math.radians(lat_deg)
@@ -1265,80 +1280,50 @@ class OSVAgentEditApp:
             x = math.cos(lat) * math.sin(lon)
             y = math.sin(lat)
             z = math.cos(lat) * math.cos(lon)
-            # Rotate by -yaw around Y, then -pitch around X
             xr = x * cos_y - z * sin_y
             zr = x * sin_y + z * cos_y
             yr = y * cos_p + zr * sin_p
             zf = -y * sin_p + zr * cos_p
             return cx + xr * radius, cy - yr * radius, zf
 
-        # Outer sphere boundary
+        # Outer sphere boundary (white, thicker)
         canvas.create_oval(
             cx - radius, cy - radius, cx + radius, cy + radius,
-            outline=M3["outline"], width=2, fill="",
+            outline=line_color, width=line_width, fill="",
         )
 
-        # Draw latitude parallels (-45, 0 horizon, +45)
-        for lat in (-45, 0, 45):
-            is_horizon = lat == 0
-            pts: list[float] = []
-            for lon in range(-180, 181, 10):
-                px, py, zf = project(lat, lon)
-                if zf >= -0.05:
-                    pts.extend((px, py))
-                else:
-                    if len(pts) >= 4:
-                        canvas.create_line(
-                            *pts,
-                            fill=M3["warning"] if is_horizon else M3["outline_variant"],
-                            width=2 if is_horizon else 1,
-                            smooth=True,
-                        )
-                    pts = []
-            if len(pts) >= 4:
-                canvas.create_line(
-                    *pts,
-                    fill=M3["warning"] if is_horizon else M3["outline_variant"],
-                    width=2 if is_horizon else 1,
-                    smooth=True,
-                )
+        # Single horizontal line (equator, lat=0)
+        pts: list[float] = []
+        for lon in range(-180, 181, 6):
+            px, py, zf = project(0.0, lon)
+            if zf >= -0.05:
+                pts.extend((px, py))
+            else:
+                if len(pts) >= 4:
+                    canvas.create_line(*pts, fill=line_color, width=line_width, smooth=True)
+                pts = []
+        if len(pts) >= 4:
+            canvas.create_line(*pts, fill=line_color, width=line_width, smooth=True)
 
-        # Draw longitude meridians every 45 deg (middle vertical 0 deg highlighted)
-        for lon in (-135, -90, -45, 0, 45, 90, 135, 180):
-            is_mid = lon == 0
-            pts = []
-            for lat in range(-90, 91, 10):
-                px, py, zf = project(lat, lon)
-                if zf >= -0.05:
-                    pts.extend((px, py))
-                else:
-                    if len(pts) >= 4:
-                        canvas.create_line(
-                            *pts,
-                            fill=M3["primary"] if is_mid else M3["outline_variant"],
-                            width=2 if is_mid else 1,
-                            smooth=True,
-                        )
-                    pts = []
-            if len(pts) >= 4:
-                canvas.create_line(
-                    *pts,
-                    fill=M3["primary"] if is_mid else M3["outline_variant"],
-                    width=2 if is_mid else 1,
-                    smooth=True,
-                )
-
-        # Static screen-center crosshair lines (horizontal/vertical middle guides)
-        canvas.create_line(cx - radius, cy, cx + radius, cy, fill=M3["on_surface_muted"], dash=(3, 3), width=1)
-        canvas.create_line(cx, cy - radius, cx, cy + radius, fill=M3["on_surface_muted"], dash=(3, 3), width=1)
-        canvas.create_oval(cx - 3, cy - 3, cx + 3, cy + 3, fill=M3["warning"], outline=M3["scrim"])
+        # Single vertical line (prime meridian, lon=0)
+        pts = []
+        for lat in range(-90, 91, 6):
+            px, py, zf = project(lat, 0.0)
+            if zf >= -0.05:
+                pts.extend((px, py))
+            else:
+                if len(pts) >= 4:
+                    canvas.create_line(*pts, fill=line_color, width=line_width, smooth=True)
+                pts = []
+        if len(pts) >= 4:
+            canvas.create_line(*pts, fill=line_color, width=line_width, smooth=True)
 
         # Orientation badge below the sphere
-        badge_y = min(ch - 18, cy + radius + 14)
+        badge_y = min(ch - 14, cy + radius + 14)
         canvas.create_text(
             cx, badge_y,
             text=f"Yaw {yaw_deg:.0f}°  ·  Pitch {pitch_deg:.0f}°  ·  FOV {fov_deg:.0f}°",
-            fill=M3["on_surface"],
+            fill=line_color,
             font=FONTS["mono_sm"],
             anchor=tk.CENTER,
         )
@@ -1829,23 +1814,46 @@ class OSVAgentEditApp:
             or self._reframe_running
         )
         has_edl = 0 <= self.selected_edl_idx < len(self.project.edls)
+        edl_doc = self.project.edls[self.selected_edl_idx] if has_edl else None
         has_sec = (
-            has_edl
-            and 0 <= self.selected_sec_idx < len(self.project.edls[self.selected_edl_idx].segments)
+            edl_doc is not None
+            and 0 <= self.selected_sec_idx < len(edl_doc.segments)
         )
-        if has_edl and not has_sec:
+        sel_seg = edl_doc.segments[self.selected_sec_idx] if (has_sec and edl_doc is not None) else None
+        sel_is_360 = self._is_seg_360(sel_seg) if has_sec else False
+        edl_has_360 = bool(edl_doc and any(self._is_seg_360(s) for s in edl_doc.segments))
+
+        if has_edl and not has_sec and edl_has_360:
             if not self._rerun_reframe_btn.winfo_manager():
                 self._rerun_reframe_btn.pack(side=tk.LEFT)
             self._rerun_reframe_btn.set_enabled(not busy)
         elif self._rerun_reframe_btn.winfo_manager():
             self._rerun_reframe_btn.pack_forget()
 
-        if has_sec:
+        if has_sec and sel_is_360:
             if not self._rerun_reframe_selected_btn.winfo_manager():
                 self._rerun_reframe_selected_btn.pack(side=tk.LEFT)
             self._rerun_reframe_selected_btn.set_enabled(not busy)
         elif self._rerun_reframe_selected_btn.winfo_manager():
             self._rerun_reframe_selected_btn.pack_forget()
+
+        if hasattr(self, "_reframe_ctrl_frame"):
+            show_reframe_bar = sel_is_360 if has_sec else (edl_has_360 if has_edl else False)
+            if show_reframe_bar:
+                if not self._reframe_ctrl_frame.winfo_manager():
+                    if hasattr(self, "_playback_bar"):
+                        self._reframe_ctrl_frame.pack(fill=tk.X, before=self._playback_bar)
+                    else:
+                        self._reframe_ctrl_frame.pack(fill=tk.X)
+            elif self._reframe_ctrl_frame.winfo_manager():
+                self._reframe_ctrl_frame.pack_forget()
+
+        if hasattr(self, "_reframe_stab_cb") and self._reframe_stab_cb is not None:
+            stab_enabled = (not busy) and (sel_is_360 if has_sec else edl_has_360)
+            self._reframe_stab_cb.configure(state="readonly" if stab_enabled else "disabled")
+
+        if hasattr(self, "preview_canvas") and not getattr(self, "_preview_dragging", False):
+            self.preview_canvas.configure(cursor="crosshair" if sel_is_360 else "arrow")
 
     def _set_reframe_controls_busy(self, busy: bool) -> None:
         if hasattr(self, "_reframe_scales"):
@@ -4634,12 +4642,18 @@ class OSVAgentEditApp:
             self._redraw_preview_canvas()
 
     def _refresh_kf_ui(self, doc: EDLDocument, seg: EDLSegment) -> None:
-        self.kf_status_var.set(f"KF: {len(seg.keyframes)} ◆" if seg.keyframes else "KF: Static")
+        is_360 = self._is_seg_360(seg)
+        self.kf_status_var.set((f"KF: {len(seg.keyframes)} ◆" if seg.keyframes else "KF: Static") if is_360 else "")
         iid = self._sec_to_iid.get((self.selected_edl_idx, self.selected_sec_idx))
         if iid:
-            kf_badge = f" ◆{len(seg.keyframes)}" if seg.keyframes else ""
-            self.tree.item(iid, values=(f"{seg.duration_sec:.1f}s y{seg.yaw:.0f}°{kf_badge}",))
-        lines = [f"Clip: {seg.clip_id}", f"Range: {seg.in_sec:.2f}s – {seg.out_sec:.2f}s ({seg.duration_sec:.2f}s)", f"Reframe: yaw {seg.yaw:.0f}° · pitch {seg.pitch:.0f}° · fov {seg.fov:.0f}°"]
+            if is_360:
+                kf_badge = f" ◆{len(seg.keyframes)}" if seg.keyframes else ""
+                self.tree.item(iid, values=(f"{seg.duration_sec:.1f}s y{seg.yaw:.0f}°{kf_badge}",))
+            else:
+                self.tree.item(iid, values=(f"{seg.duration_sec:.1f}s",))
+        lines = [f"Clip: {seg.clip_id}", f"Range: {seg.in_sec:.2f}s – {seg.out_sec:.2f}s ({seg.duration_sec:.2f}s)"]
+        if is_360:
+            lines.append(f"Reframe: yaw {seg.yaw:.0f}° · pitch {seg.pitch:.0f}° · fov {seg.fov:.0f}°")
         if seg.transcript_cue:
             lines.append(f"Cue: {seg.transcript_cue}")
         if seg.note:
@@ -4648,6 +4662,7 @@ class OSVAgentEditApp:
         self.details_text.delete("1.0", tk.END)
         self.details_text.insert("1.0", "\n".join(lines))
         self.details_text.configure(state=tk.DISABLED)
+        self._update_reframe_buttons()
 
     def _current_local_sec(self) -> float:
         hit = self.project.segment_at(self.playhead_sec)
@@ -4658,7 +4673,7 @@ class OSVAgentEditApp:
 
     def _add_or_update_keyframe(self) -> None:
         cur = self._current_segment()
-        if not cur or self._analyzing_sources:
+        if not cur or self._analyzing_sources or not self._is_seg_360(cur[1]):
             return
         doc, seg = cur
         seg.set_keyframe(self._current_local_sec(), self.yaw_var.get(), self.pitch_var.get(), self.fov_var.get(), roll=seg.roll)
@@ -4667,7 +4682,7 @@ class OSVAgentEditApp:
 
     def _remove_keyframe(self) -> None:
         cur = self._current_segment()
-        if not cur or self._analyzing_sources:
+        if not cur or self._analyzing_sources or not self._is_seg_360(cur[1]):
             return
         doc, seg = cur
         local_sec = self._current_local_sec()
@@ -4699,7 +4714,7 @@ class OSVAgentEditApp:
 
     def _snap_prev_reframe(self) -> None:
         cur = self._current_segment()
-        if not cur or self._analyzing_sources or self._reframe_running:
+        if not cur or self._analyzing_sources or self._reframe_running or not self._is_seg_360(cur[1]):
             return
         _doc, seg = cur
         if not seg.keyframes:
@@ -4718,7 +4733,7 @@ class OSVAgentEditApp:
 
     def _snap_next_reframe(self) -> None:
         cur = self._current_segment()
-        if not cur or self._analyzing_sources or self._reframe_running:
+        if not cur or self._analyzing_sources or self._reframe_running or not self._is_seg_360(cur[1]):
             return
         _doc, seg = cur
         if not seg.keyframes:
@@ -4737,7 +4752,7 @@ class OSVAgentEditApp:
 
     def _on_reframe_changed(self) -> None:
         cur = self._current_segment()
-        if not cur or self._analyzing_sources or self._llm_edl_running or self._storyline_running or self._reframe_running:
+        if not cur or self._analyzing_sources or self._llm_edl_running or self._storyline_running or self._reframe_running or not self._is_seg_360(cur[1]):
             return
         doc, seg = cur
         yaw, pitch, fov = float(self.yaw_var.get()), float(self.pitch_var.get()), float(self.fov_var.get())

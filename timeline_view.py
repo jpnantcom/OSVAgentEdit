@@ -1065,9 +1065,11 @@ class DualTrackTimeline(tk.Frame):
             sub_color = M3["on_surface_dim"] if is_excluded else M3["on_surface_muted"]
             card_inner_w = max(40.0, (draw_x1 - x0) - 16.0)
 
-            # Header row: title only (no clip name, date, or time) + selected-only icon button
+            # Header row: title + optional 360° sphere icon + selected-only toggle button
+            is_360 = bool(seg.is_360 or (seg.source_path and Path(seg.source_path).suffix.lower() == ".osv"))
             show_toggle_icon = is_sel and not is_shimmering
-            title_w = card_inner_w - (SEC_ICON_BTN_SIZE + 6 if show_toggle_icon else 0)
+            right_reserve = (SEC_ICON_BTN_SIZE + 6 if show_toggle_icon else 0) + (18 if is_360 else 0)
+            title_w = card_inner_w - right_reserve
             sec_title = seg.beat or seg.label
             c.create_text(
                 x0 + 8, y0 + 14,
@@ -1077,6 +1079,11 @@ class DualTrackTimeline(tk.Frame):
                 font=FONTS["label"],
                 width=max(24, int(title_w)),
             )
+            if is_360:
+                gx = (draw_x1 - 6 - SEC_ICON_BTN_SIZE - 12) if show_toggle_icon else (draw_x1 - 14)
+                gy = y0 + 14
+                globe_photo = self._icon_cache.get("globe", size=13, color=M3["on_surface"] if not is_excluded else M3["on_surface_dim"])
+                c.create_image(gx, gy, image=globe_photo, anchor=tk.CENTER)
 
             # Include / Exclude icon button (ONLY visible when section is selected and not reframing)
             if show_toggle_icon:
@@ -1101,7 +1108,6 @@ class DualTrackTimeline(tk.Frame):
             th = SEC_THUMB_SIZE[1]
             ty0 = y0 + 28
             tx = x0 + thumb_pad
-            is_360 = bool(seg.is_360 or (seg.source_path and Path(seg.source_path).suffix.lower() == ".osv"))
             for t_idx, ratio in enumerate(sample_ratios):
                 if t_idx == n_thumbs - 1:
                     tw = max(24, int(round((draw_x1 - thumb_pad) - tx)))
@@ -1169,7 +1175,7 @@ class DualTrackTimeline(tk.Frame):
                         )
                         c.tag_lower(box_id, drop_tid)
 
-            if not is_shimmering and seg.keyframes and dur > 0:
+            if is_360 and not is_shimmering and seg.keyframes and dur > 0:
                 ky = y1 - 8
                 for kf in seg.keyframes:
                     kx = x0 + 6 + max(0.0, min(1.0, kf.t_sec / dur)) * max(1.0, draw_x1 - x0 - 12)
