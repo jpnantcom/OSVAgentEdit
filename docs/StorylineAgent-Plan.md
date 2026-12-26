@@ -1,5 +1,12 @@
 # StorylineAgent Implementation Plan (LLM-Oriented Spec)
 
+> **Status (checked against commit 83ece9e): partially implemented. The body below is the original plan, not a description of the code.**
+> - Implemented: `storyline_agent.py` (CLI, single-pass and map-reduce, validator, draft EDLs), `storyline_plan` persistence in `project_store.py`, draft-card rendering in `timeline_view.py`, worker/batch/in-place-upgrade handlers in `app_ui.py`, `test_storyline_agent.py`.
+> - Not wired: no **Build Storyline**, **Generate EDL** or **Generate All Drafts** buttons exist (`_build_storyline_btn` is referenced but never created), so the UI flow cannot run.
+> - Diverges: prompts are in `prompts/storyline_*.md` (not `Storyline_Prompt.md`); calls go through `llm_service.py` (Gemini or Ollama).
+> - Not covered by tests: in-place draft upgrade.
+> - The UI's **Storyline** button is a different feature (`storyline_builder.py`, see [pipelines](pipelines.md)).
+
 ## 1. Objective & Scope
 
 Add a **StorylineAgent** stage before the existing per-clip EDL/reframe pipeline (`llm_edl.generate_edl_2pass()`).

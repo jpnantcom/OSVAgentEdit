@@ -1,42 +1,48 @@
 # OSVAgentEdit
 
-Cross-platform desktop multi-EDL project editor and live 360° reframe previewer powered by **OpenOSV** (`osvtool`) and **DuckDB**.
+Python/Tkinter desktop editor that groups DJI Osmo 360 (`.OSV`) and flat video clips into a storyline, lets a Vision LLM (Gemini or local Ollama) choose sections and 360° framing, and previews/plays the result. Projects are stored in DuckDB. Rendering uses [OpenOSV](https://github.com/Kemerd/OpenOSV) through its `osvpy` native library.
 
-LLM-oriented architecture, UI, data-model, and pipeline documentation is in [`docs/README.md`](docs/README.md).
+Developer/agent documentation: [`docs/README.md`](docs/README.md).
 
-## Layout
-- **Sources:** Browse analyzed clips and select a working folder for recursive ingestion.
-- **Preview:** Live OpenOSV frame preview with interactive `yaw` / `pitch` / `fov` / `stab` controls.
-- **Storyboard:** The project EDL overview switches to a selected source's Contact Sheet. Use **↑ Storyboard** to return to the project overview. **Add To Timeline** runs the three-pass Gemini EDL workflow with live progress; its Pass 1 draft appears in the visible-but-locked timeline. During Pass 3 the preview follows the exact samples/reframe and shows the model's issue description. Flat clips skip 360° reframing passes.
-- **Timeline:** The clip overview and selected EDL slices share a two-track timeline with drag-to-reorder and slice trimming.
-
-## DuckDB Project Format (`.duckdb`)
-Projects are saved as a DuckDB database containing three tables:
-- `project_meta` — project name, schema version, last updated timestamp
-- `edls` — ordered list of EDL scripts (`edl_id`, `name`, `source_json_path`, `schema_kind`, `default_fps`, `order_index`, `raw_json`)
-- `edl_sections` — ordered series of sections across all EDLs (`section_uid`, `edl_id`, `order_index`, `clip_id`, `source_path`, `beat`, `in_sec`, `out_sec`, `yaw`, `pitch`, `roll`, `fov`, `stab`, `keep_audio`, `transcript_cue`, `note`, `is_360`, `raw_json`)
-
-## Supported EDL JSON Formats
-- Per-clip `reframe_plan.json` (`clip`, `fps`, `segments[].yaw/pitch/roll/fov/stab`)
-- Day-level `EDL.json` (`segments[].source_file`, `reframe: { yaw_deg, pitch_deg, roll_deg, fov_deg }`, `keep_audio`, `asr_cue`, `note`)
+## Platform support
+- **Windows:** the only platform with preview/render support. `bin/` ships Windows DLLs only.
+- **Linux:** the window opens and the test suite passes, but nothing can be rendered or decoded through `osvpy` because no Linux build of it is included.
+- **macOS:** not verified; no native library included.
 
 ## Requirements
-- Python 3.10+ (with standard-library `tkinter`)
-- `Pillow` and `duckdb` (`pip install -r requirements.txt`)
-- [OpenOSV](https://github.com/Kemerd/OpenOSV) CLI (`osvtool` / `osvtool.exe`)
+- Python 3.10+ with `tkinter`
+- `Pillow`, `duckdb` (`pip install -r requirements.txt`)
+- `ffmpeg` on `PATH` or `FFMPEG_PATH` (needed to analyze clips)
+- `ffplay` on `PATH` or `FFPLAY_PATH` (audio during playback)
+- An LLM: a Gemini API key, or a running Ollama server with a vision model
+- Optional, for transcripts: `numpy torch transformers accelerate huggingface_hub` (Whisper + Silero VAD; models download on first use)
 
 ## Run
-### Windows
+Windows:
 ```powershell
 .\run.ps1
-# open a DuckDB project or import a JSON EDL directly:
-python osv_agent_edit.py "E:\Osaka2026\FinalClip\osaka_project.duckdb"
+.\run.ps1 "E:\Trip\project.duckdb"
 ```
-
-### macOS / Linux
+Linux / macOS:
 ```bash
-chmod +x run.sh
 ./run.sh
-# or:
-python3 osv_agent_edit.py /path/to/project.duckdb
+./run.sh /path/to/project.duckdb
 ```
+The only accepted argument is an existing `.duckdb` project; anything else opens the start page.
+
+## Workflow
+1. On the start page choose the LLM provider, then create a project (name, footage folder containing `.OSV`/`.MP4`, save folder on a fixed local drive) or open an existing one.
+2. Clips are analyzed automatically (probe, optional transcription, silence detection).
+3. Press **Storyline** (left panel) to group clips by capture time, describe them and arrange story chapters.
+4. **Add to Timeline** on a clip group (or **Add Chapter**) keeps/drops sections with the LLM, then reframes the kept 360° sections.
+5. Adjust framing by dragging/scrolling the preview, include/exclude sections, reorder groups, press **▶ Play**.
+
+The Gemini API key entered on the start page is saved in plain text inside the `.duckdb` file; do not share project files that contain it.
+
+There is no video export. Importing JSON EDL files is not available from the UI.
+
+## Tests
+```bash
+python -m unittest discover
+```
+One UI test opens a real Tk window, so a display is required.

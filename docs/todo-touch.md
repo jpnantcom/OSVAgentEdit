@@ -1,5 +1,8 @@
 # Touch & Drag-to-Scroll Panning TODO
 
+> **Status (checked against commit 83ece9e): not implemented.** No drag-to-pan, inertia or fractional wheel accumulator exists.
+> Stale details below: the Sources panel has been removed; the Storyline list is now the **left** panel; the Contact Sheet view is unreachable from the UI; line numbers are outdated.
+
 ## Problem Statement
 
 On Windows touchscreens, panning the scrollable left and right panels does not work.

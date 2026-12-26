@@ -10,9 +10,11 @@ Implemented by `app_ui.py`, `contact_card.py`, `ui_theme.py`, and `project_store
 4. `compute_silence_spans()` complements merged speech ranges. Speech and silence are sorted into chronological events. Repeated ASR loops may be compressed in `transcript_clean`; the raw transcript remains available.
 5. UI analysis is sequential per queue. Contact-card results are attached to `SourceMediaItem`, sidecar JSON is attempted, and each source is upserted into DuckDB when the project has a path.
 
-Whisper dependencies are optional and not in the mandatory `requirements.txt` set. FFmpeg must be discoverable through `FFMPEG_PATH`, the configured installation, or `PATH`. The source media is read; contact JSON/thumbnails are sidecar/cache outputs.
+Whisper/VAD dependencies (`numpy`, `torch`, `transformers`, `accelerate`, `huggingface_hub`) are optional and not in `requirements.txt`; without them the card records `asr_error` and has no speech events. FFmpeg is required (`FFMPEG_PATH`, a hard-coded `D:\Programs\ffmpeg` path, or `PATH`). Source media is only read.
 
 ## Contact Sheet Rendering
+
+`ContactSheetView` is currently unreachable from the UI (no source cards); this describes the code.
 
 `ContactSheetView` consumes only a `SourceMediaItem.contact_card`; it does not run transcription. For each event it creates a timestamp separator and event block.
 
@@ -22,25 +24,38 @@ Whisper dependencies are optional and not in the mandatory `requirements.txt` se
 - Thumbnail lookup order prefers existing ContactSheets thumbnail files, then in-process OpenOSV decode for `.OSV`, or in-process flat decode / FFmpeg extraction for flat video.
 - Loader threads carry a generation ID. A source change invalidates old results before they are painted.
 
-## Contact Sheet to Timeline EDL
+## Storyline Build Pipeline (`storyline_builder.py`)
 
-The Storyboard **Add To Timeline** action calls `llm_edl.generate_edl_2pass()` on a daemon worker, passing the selected source path and Contact Sheet JSON. Pass 1's segment cap is the number of Contact Sheet events minus silence events (a CLI `--max-segments` value can impose a lower cap). Once Pass 1 validates, its draft EDL is inserted into the main timeline immediately; subsequent pass callbacks update that same EDL. The worker writes intermediate composite pages to a temporary directory and streams UI updates to Tk with `root.after(...)`.
+Triggered by **Storyline** / **Regenerate**.
 
-1. **Pass 1:** Gemini selects/combines story events into a bounded set of narrative segments.
-2. **Pass 2:** For 360° clips, Gemini chooses framing and keyframes from four-yaw samples. After each segment result, the app selects that segment's midpoint and displays a preview rendered with the returned reframe. Flat clips explicitly report that this pass is skipped.
-3. **Pass 3:** A bounded review loop renders actual reframed previews for 360° segments, then asks Gemini to accept or adjust them. Flat clips explicitly report that this pass is skipped because there are no 360° reframe keyframes to refine.
+1. `group_sources_by_time()` chains chronological clips while the gap from the previous clip is at most 10 minutes.
+2. `build_storyline_groups()`: per clip, a contact sheet sampled every 2 s (max 24 samples; 360 as 4-yaw quads) → LLM `event`, `landmarks`, `city_country` (`clip_event` / `clip_event_cont` prompts). Then one middle-frame sheet per group → `location` (`group_location`).
+3. `build_overall_story_groups()`: text-only → `overall_narrative` + chapters and excluded groups (`overall_narrative` prompt). **Group Stories** / **Regroup Stories** reruns only this step.
+
+## Group Section Judging
+
+Triggered by group **Add to Timeline**. `build_group_edls_from_storyline()` drafts the group storyline (`group_draft`), then judges every contact-card event of every clip (`judge_section`), text only. A clip without events becomes one whole-clip section. Excluded sections stay in the EDL with `included=False`, `keep_audio="mute"`.
+
+## Per-Clip 3-Pass EDL (`llm_edl.py`, CLI)
+
+`generate_edl_2pass()` takes a source path and Contact Sheet JSON. Its UI caller (`_generate_contact_sheet_edl`) is unreachable; the description of UI behavior below applies to that code path only. Pass 1's segment cap is the number of Contact Sheet events minus silence events (a CLI `--max-segments` value can impose a lower cap). Once Pass 1 validates, its draft EDL is inserted into the main timeline immediately; subsequent pass callbacks update that same EDL. The worker writes intermediate composite pages to a temporary directory and streams UI updates to Tk with `root.after(...)`.
+
+1. **Pass 1:** the LLM selects/combines story events into a bounded set of narrative segments.
+2. **Pass 2:** For 360° clips, the LLM chooses framing and keyframes from four-yaw samples. After each segment result, the app selects that segment's midpoint and displays a preview rendered with the returned reframe. Flat clips explicitly report that this pass is skipped.
+3. **Pass 3:** A bounded review loop renders actual reframed previews for 360° segments, then asks the LLM to accept or adjust them. Flat clips explicitly report that this pass is skipped because there are no 360° reframe keyframes to refine.
 
 The UI updates a Storyboard status label and the app status bar for each pass, disables **Add To Timeline**, and locks timeline interaction while keeping the draft visible. During Pass 3, each rendered sample moves the playhead and displays the exact generated frame/reframe values; the model's issue description is overlaid on Preview. On success the app saves the final EDL when the project has a path; failures remain inline and re-enable Retry. The CLI uses the same pipeline, accepts source media and Contact Sheet JSON as positional arguments, and can write composite pages plus EDL JSON.
 
-Prompt wording is loaded from the repository-root `EDL_Prompt.md` at each model pass; `$name` placeholders are substituted with clip/pass context. The default model is `gemini-3.5-flash-lite` unless `GEMINI_MODEL` or `--model` overrides it. The key loader accepts `GEMINI_KEY`/`GEMINI_API_KEY` from the environment or the configured `--env` file; never log or print credentials. `--refine-existing` runs Pass 3 on an existing EDL and skips Passes 1 and 2.
+Prompts are `prompts/pass1_segments.md`, `pass2_reframe.md`, `pass3_refine.md`. `generate_edl_2pass()` defaults to `refine_iters=0`; the CLI and the UI code path use 1. The CLI takes `--provider`, `--model`, `--ollama-url`, `--env`; `--refine-existing` runs only Pass 3 on an existing EDL.
 
 ## Interactive Preview Rendering
 
 `OSVAgentEditApp` converts global playhead position into an `EDLSegment`, source second, frame index (`round(source_sec * fps)`), and sampled `(yaw, pitch, roll, fov)`.
 
 - `OpenOSVRenderer.submit()` returns a cached image immediately or replaces its pending request. The worker therefore favors the latest scrubbing request over stale queued frames.
-- `.OSV` inputs use `OsvClip` for calibrated reframe rendering. Flat video and `.LRF` proxy inputs use `OsvVideoClip` for direct frame decoding; do not send these inputs through the calibration-dependent panorama renderer.
+- `.OSV` inputs use `OsvClip` for calibrated reframe rendering; other inputs use `OsvVideoClip` for direct frame decoding.
 - The worker reuses its active native clip while input/options match and reports the native backend with each render result.
+- Interactive preview renders the original source at 640x360; `use_proxy` has no UI control. Analysis, sheet and thumbnail code prefer a same-stem `.LRF` proxy.
 - Results include request ID, timing, cache/backend metadata, and errors; stale results are ignored by the app.
 - `osvpy.py` exposes `OsvClip` for 360 rendering and `OsvVideoClip` for flat frame decoding through the native library.
 - The interactive renderer uses the same native decoders as Contact Sheet frame extraction, with yaw/pitch/FOV reframing applied only to `.OSV` inputs.
@@ -54,6 +69,26 @@ Implemented by `edl_player.py`, `osv_renderer.py`, and `app_ui.py`:
 3. **Audio-synced render loop**: `AudioPlayer` spawns `ffplay -nodisp -autoexit -loglevel quiet -ss <src_sec> -t <remaining>` (`CREATE_NO_WINDOW` on Windows) per segment when `keep_audio != "mute"`. The playback thread reads wall-clock elapsed time per iteration, resolves `(frame_idx, yaw, pitch, roll, fov)`, and calls `renderer.render_sync(use_cache=False)`. Target cadence is 25 fps (`40 ms`); if a render overruns, the next iteration jumps directly to the current clock time, dropping intermediate frames.
 4. **Main-thread frame coalescing**: `_on_playback_frame_bg()` writes into a single slot (`_latest_playback_frame`) and schedules one `root.after(0, _paint_latest_playback_frame)` callback at a time so Tk canvas redraws cannot queue-backlog behind rendering.
 5. **Debug logging**: `_debug_log()` in `app_ui.py` prints and appends timestamped `[GroupCard]`, `[AddGroupClick]`, `[GroupWorker]`, `[ApplySection]`, `[GroupFinish]`, `[Reframe]`, `[ReframeWorker]`, and `[ReframeFinish]` traces to `osv_debug.log` beside `app_ui.py`.
+
+## LLM Providers (`llm_service.py`)
+
+- `create_llm_service(provider, model, api_key, env_path, ollama_base_url)` returns `GeminiLLMService` or `OllamaLLMService`; both expose `generate_json(prompt, image_paths, response_schema)`.
+- The app passes per-project settings (`_project_llm_kwargs`). Empty values fall back to environment variables.
+- Schemas are written Gemini-style (`OBJECT`, `STRING`); Ollama gets them lowercased.
+- Gemini key lookup: project value, `GEMINI_KEY`/`GEMINI_API_KEY`, then the `.env` path (`D:\Personal\.env` default).
+
+## Configuration (environment)
+
+| Variable | Default / use |
+| --- | --- |
+| `LLM_PROVIDER` | `gemini`; CLI default provider |
+| `GEMINI_KEY`, `GEMINI_API_KEY` | Gemini key fallback |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` |
+| `OLLAMA_BASE_URL` | `http://localhost:11434` |
+| `OLLAMA_MODEL` | `gemma3:12b` |
+| `OSVPY_DLL` | native library path; precedes `bin/osvpy.dll`, but a saved `~/.osv_agent_edit.json` path wins over both |
+| `FFMPEG_PATH`, `FFPLAY_PATH` | tool paths; otherwise `PATH` |
+| `HF_HOME`, `TORCH_HOME`, `OSV_WHISPER_SITE_PACKAGES` | Whisper/VAD cache and extra packages (`D:\Programs\...` defaults) |
 
 ## Group EDL 360° Reframing Pipeline
 
