@@ -29,6 +29,7 @@ PROMPT_FILES: dict[str, str] = {
 DEFAULT_TIME_GAP_MINUTES = 10.0
 DEFAULT_SAMPLE_INTERVAL_SEC = 2.0
 DEFAULT_MAX_SAMPLES_PER_CLIP = 24
+MAX_JUDGE_TRANSCRIPT_CHARS = 1800
 STORYLINE_THUMBNAIL_FRACTIONS: tuple[float, float, float, float] = (0.0, 0.3, 0.6, 0.9)
 STORYLINE_THUMBNAIL_VERSION = 1
 QUAD_YAWS: tuple[int, int, int, int] = (0, 90, 180, 270)
@@ -876,6 +877,25 @@ def _compact_section_payload(section: dict[str, Any], section_index: int) -> dic
     }
 
 
+def _split_transcript_chunks(text: str, max_chars: int = MAX_JUDGE_TRANSCRIPT_CHARS) -> list[str]:
+    cleaned = (text or "").strip()
+    if not cleaned or len(cleaned) <= max_chars:
+        return [cleaned]
+    chunks: list[str] = []
+    remaining = cleaned
+    while len(remaining) > max_chars:
+        cut = remaining.rfind(" ", 0, max_chars + 1)
+        if cut <= max_chars // 2:
+            cut = max_chars
+        part = remaining[:cut].strip()
+        if part:
+            chunks.append(part)
+        remaining = remaining[cut:].strip()
+    if remaining:
+        chunks.append(remaining)
+    return chunks or [cleaned]
+
+
 def build_group_edls_from_storyline(
     groups: list[dict[str, Any]],
     sources: list[SourceMediaItem],
@@ -1030,25 +1050,59 @@ def build_group_edls_from_storyline(
                     )
                     on_section_analyzing(group_id, pending_seg)
 
-                judge_prompt = judge_tpl.substitute(
-                    header_time=header_time,
-                    location=location,
-                    group_storyline=group_storyline or "(none)",
-                    clip_id=clip_id,
-                    clip_event=str(ce.get("event") or "(none)"),
-                    clip_landmarks=clip_lm,
-                    section_json=json.dumps(sec_payload, ensure_ascii=False, indent=2),
-                )
+                transcript_chunks = _split_transcript_chunks(sec_payload["transcript"])
                 include = False
                 reason = ""
                 beat = ""
-                try:
-                    j_raw = service.generate_json(judge_prompt, [], JUDGE_SECTION_SCHEMA)
-                    include = bool(j_raw.get("include"))
-                    reason = str(j_raw.get("reason") or "").strip()
-                    beat = str(j_raw.get("beat") or "").strip()
-                except Exception as exc:
-                    reason = f"(Judge error: {exc})"
+                first_inc_reason = ""
+                first_inc_beat = ""
+                last_reason = ""
+                last_beat = ""
+                chunk_errors: list[str] = []
+                for t_idx, t_chunk in enumerate(transcript_chunks, start=1):
+                    chunk_payload = dict(sec_payload)
+                    chunk_payload["transcript"] = t_chunk
+                    if len(transcript_chunks) > 1:
+                        chunk_payload["chunk_index"] = t_idx
+                        chunk_payload["total_chunks"] = len(transcript_chunks)
+                        if on_progress:
+                            on_progress(
+                                f"EDL Judge: group {g_idx}/{total_groups}, clip {c_idx}/{total_clips} ({clip_id}), "
+                                f"section {s_idx}/{len(raw_events)} (chunk {t_idx}/{len(transcript_chunks)})…"
+                            )
+                    judge_prompt = judge_tpl.substitute(
+                        header_time=header_time,
+                        location=location,
+                        group_storyline=group_storyline or "(none)",
+                        clip_id=clip_id,
+                        clip_event=str(ce.get("event") or "(none)"),
+                        clip_landmarks=clip_lm,
+                        section_json=json.dumps(chunk_payload, ensure_ascii=False, indent=2),
+                    )
+                    try:
+                        j_raw = service.generate_json(judge_prompt, [], JUDGE_SECTION_SCHEMA)
+                        c_inc = bool(j_raw.get("include"))
+                        c_reason = str(j_raw.get("reason") or "").strip()
+                        c_beat = str(j_raw.get("beat") or "").strip()
+                        if c_inc:
+                            include = True
+                            if not first_inc_reason:
+                                first_inc_reason = c_reason
+                            if not first_inc_beat:
+                                first_inc_beat = c_beat
+                        last_reason = c_reason or last_reason
+                        last_beat = c_beat or last_beat
+                    except Exception as exc:
+                        chunk_errors.append(str(exc))
+                if include:
+                    reason = first_inc_reason or last_reason
+                    beat = first_inc_beat or last_beat
+                elif chunk_errors:
+                    reason = f"(Judge error: {'; '.join(chunk_errors)})"
+                    beat = last_beat
+                else:
+                    reason = last_reason
+                    beat = last_beat
 
                 judged_entry = {
                     "clip_id": clip_id,

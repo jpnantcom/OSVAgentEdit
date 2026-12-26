@@ -24,7 +24,7 @@ COL_GAP = 8
 ROW_GAP = 10
 OUTER_PAD = 8
 BG_COLOR = (18, 18, 22)
-MAX_ROWS_PER_PAGE = 24  # 12 seconds per page keeps height reasonable for VLLMs
+MAX_ROWS_PER_PAGE = 12  # 6 seconds per page/chunk keeps peak VLLM GPU VRAM bounded
 
 REF_DURATION_SEC = 2.0
 REF_FRAME_COUNT = 4  # last 2 seconds at 2 fps
@@ -420,8 +420,8 @@ def reframe_group_edl(
     log_fn: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Set Stab='smooth-horizon' for all clips, build pure 2fps 4-yaw contact sheets for included 360° sections,
-    call VLLM once per section (passing previous section's last 2s / 4 reframed flat frames from section 2 onwards),
-    apply keyframes, and save contact sheets for inspection.
+    call VLLM once per contact-sheet chunk (sending at most one chunk page plus optional 2s continuity strip
+    per request to prevent GPU OOM on long sections), merge and validate keyframes, and save contact sheets.
 
     If ``only_segment_id`` is provided, only that included 360° section is reframed (its stab is set to
     ``smooth-horizon`` and the preceding included 360° section's existing reframed last 2s is used as continuity
@@ -545,100 +545,263 @@ def reframe_group_edl(
                 f"({len(sampled_times)} rows @ {SAMPLE_INTERVAL_SEC}s): {[p.name for p in sheet_paths]}"
             )
 
-            image_paths: list[Path] = []
-            if prev_ref_path is not None and prev_ref_path.is_file():
-                image_paths.append(prev_ref_path)
-                img_desc = (
-                    f"- Image 1: reference strip from the LAST 2 SECONDS (4 flat reframed frames, 0.5s apart) "
-                    f"of the previous section ({prev_ref_seg_id}).\n"
-                    f"- Image 2..{1 + len(sheet_paths)}: current section 4-yaw contact sheet "
-                    f"({len(sampled_times)} rows, 0.5s apart, 4 columns = yaw 0, 90, 180, 270 left-to-right)."
-                )
-            else:
-                img_desc = (
-                    f"- Image 1..{len(sheet_paths)}: current section 4-yaw contact sheet "
-                    f"({len(sampled_times)} rows, 0.5s apart, 4 columns = yaw 0, 90, 180, 270 left-to-right)."
-                )
-            image_paths.extend(sheet_paths)
-
             dur = max(0.0, seg.duration_sec)
-            max_kfs = max(3, min(12, int(round(dur / 2.0)) + 2))
             used_ref = prev_ref_path if (prev_ref_path is not None and prev_ref_path.is_file()) else None
 
-            kfs: list[ReframeKeyframe] = []
-            reasoning = ""
-            yaw_reasons: list[str] = []
-            yaw_kf_warnings: dict[int, list[str]] = {}
-            retry_feedback = ""
-            call_failed = False
-
-            for attempt in range(1, MAX_YAW_REFRAME_ATTEMPTS + 1):
-                prompt = prompt_tpl.substitute(
-                    group_id=group_id,
-                    location=location or "(unspecified)",
-                    group_storyline=group_storyline or "(none)",
-                    section_order=str(idx),
-                    total_sections=str(total_in_group),
-                    segment_id=seg.id,
-                    clip_id=seg.clip_id,
-                    duration_sec=f"{dur:.2f}",
-                    in_sec=f"{seg.in_sec:.2f}",
-                    out_sec=f"{seg.out_sec:.2f}",
-                    beat=seg.beat or "(none)",
-                    transcript_cue=seg.transcript_cue or "(no dialog)",
-                    image_description=img_desc,
-                    max_keyframes=str(max_kfs),
-                    retry_feedback=retry_feedback,
+            chunk_times_list = [
+                sampled_times[i : i + MAX_ROWS_PER_PAGE]
+                for i in range(0, len(sampled_times), MAX_ROWS_PER_PAGE)
+            ] or [sampled_times]
+            n_chunks = len(sheet_paths)
+            if n_chunks > 1:
+                _log(
+                    f"[Reframe] Chunking long section {seg.id} ({dur:.2f}s, {len(sampled_times)} rows) "
+                    f"into {n_chunks} VLLM call(s) (max {MAX_ROWS_PER_PAGE} rows/chunk)"
                 )
-                try:
-                    result = llm_service.generate_json(prompt, image_paths, GROUP_REFRAME_SCHEMA)
-                except Exception as exc:
-                    err = f"{seg.id}: VLLM call failed on attempt {attempt}/{MAX_YAW_REFRAME_ATTEMPTS} ({exc})"
-                    summary["errors"].append(err)
-                    _log(f"[Reframe] ERROR {err}")
-                    call_failed = True
-                    break
 
-                kfs = _sanitize_keyframes(result.get("keyframes"), dur)
-                reasoning = str(result.get("reasoning") or "").strip()
-                if not kfs:
-                    kfs = [ReframeKeyframe(t_sec=0.0, yaw=seg.yaw, pitch=seg.pitch, fov=seg.fov, roll=0.0)]
+            merged_kfs: list[ReframeKeyframe] = []
+            reasoning_parts: list[str] = []
+            call_failed = False
+            chunk_prev_ref: Path | None = used_ref
+            chunk_prev_label = prev_ref_seg_id
 
-                yaw_reasons, yaw_kf_warnings = validate_yaw_transitions(kfs)
-                if not yaw_reasons:
-                    if attempt > 1:
-                        _log(f"[Reframe] {seg.id} passed yaw constraints on retry attempt {attempt}/{MAX_YAW_REFRAME_ATTEMPTS}")
-                    break
-
-                reason_block = "\n".join(f"- {r}" for r in yaw_reasons)
-                if attempt < MAX_YAW_REFRAME_ATTEMPTS:
-                    _log(
-                        f"[Reframe] REJECTED {seg.id} attempt {attempt}/{MAX_YAW_REFRAME_ATTEMPTS} "
-                        f"({len(yaw_reasons)} yaw violation(s)): {yaw_reasons}"
+            for c_idx, (sheet_path, chunk_times) in enumerate(zip(sheet_paths, chunk_times_list), start=1):
+                chunk_start_rel = max(0.0, min(dur, float(chunk_times[0]) - float(seg.in_sec)))
+                if c_idx < n_chunks:
+                    next_start_rel = max(
+                        chunk_start_rel,
+                        min(dur, float(chunk_times_list[c_idx][0]) - float(seg.in_sec)),
                     )
-                    prev_kfs_text = [k.to_dict() for k in kfs]
-                    retry_feedback = (
-                        "\n\nPREVIOUS ATTEMPT REJECTED — please try again and fix ALL of the following issues:\n"
-                        f"{reason_block}\n"
-                        f"Previous rejected keyframes: {prev_kfs_text}\n"
-                        "Use fewer yaw changes, hold angles for at least 2.0 s, and keep yaw speed <= 60 deg/s."
-                    )
-                    if on_progress:
-                        on_progress(
-                            f"Retrying reframe for {seg.id} (yaw swing rejected, attempt {attempt + 1}/{MAX_YAW_REFRAME_ATTEMPTS})…"
-                        )
+                    chunk_end_rel = next_start_rel
                 else:
-                    _log(
-                        f"[Reframe] WARN {seg.id} still violates yaw constraints after "
-                        f"{MAX_YAW_REFRAME_ATTEMPTS} tries; accepting with warning: {yaw_reasons}"
+                    chunk_end_rel = dur
+                chunk_dur = max(0.05, chunk_end_rel - chunk_start_rel)
+                chunk_in_sec = float(seg.in_sec) + chunk_start_rel
+                chunk_out_sec = float(seg.in_sec) + chunk_end_rel
+
+                image_paths: list[Path] = []
+                if chunk_prev_ref is not None and chunk_prev_ref.is_file():
+                    image_paths.append(chunk_prev_ref)
+                    if c_idx == 1:
+                        ref_desc = (
+                            f"- Image 1: reference strip from the LAST 2 SECONDS (4 flat reframed frames, 0.5s apart) "
+                            f"of the previous section ({chunk_prev_label})."
+                        )
+                    else:
+                        ref_desc = (
+                            f"- Image 1: reference strip from the LAST 2 SECONDS (4 flat reframed frames, 0.5s apart) "
+                            f"of the preceding chunk ({c_idx - 1}/{n_chunks}) of THIS SAME section ({seg.id})."
+                        )
+                    sheet_label = f"Image 2"
+                else:
+                    ref_desc = ""
+                    sheet_label = f"Image 1"
+
+                if n_chunks == 1:
+                    chunk_note = (
+                        f"- {sheet_label}: current section 4-yaw contact sheet "
+                        f"({len(chunk_times)} rows, 0.5s apart, 4 columns = yaw 0, 90, 180, 270 left-to-right)."
                     )
-                    for kf_idx, msgs in yaw_kf_warnings.items():
-                        if 0 <= kf_idx < len(kfs):
-                            kfs[kf_idx].warning = " | ".join(msgs)
-                    summary["sections_with_yaw_warnings"] += 1
+                else:
+                    chunk_note = (
+                        f"- {sheet_label}: chunk {c_idx}/{n_chunks} of section {seg.id} covering "
+                        f"{chunk_start_rel:.2f}s–{chunk_end_rel:.2f}s of {dur:.2f}s total "
+                        f"({len(chunk_times)} rows, 0.5s apart, 4 columns = yaw 0, 90, 180, 270 left-to-right). "
+                        f"Output t_sec relative to the start of THIS chunk (0.0 to {chunk_dur:.2f})."
+                    )
+                img_desc = f"{ref_desc}\n{chunk_note}" if ref_desc else chunk_note
+                image_paths.append(sheet_path)
+
+                if n_chunks == 1:
+                    chunk_max_kfs = max(3, min(12, int(round(dur / 2.0)) + 2))
+                else:
+                    chunk_max_kfs = max(2, min(8, int(round(chunk_dur / 2.0)) + 2))
+
+                prev_kf_context = ""
+                if c_idx > 1 and merged_kfs:
+                    last_kf = merged_kfs[-1]
+                    prev_kf_context = (
+                        f"\n\nCONTINUITY NOTE (chunk {c_idx}/{n_chunks} of {seg.id}):\n"
+                        f"The previous chunk ended at section t={last_kf.t_sec:.2f}s with "
+                        f"yaw={last_kf.yaw:.1f}°, pitch={last_kf.pitch:.1f}°, fov={last_kf.fov:.1f}°, roll={last_kf.roll:.1f}°. "
+                        "Keep your first keyframe (local t_sec=0.0) smoothly connected to this framing "
+                        "(yaw speed <= 60 deg/s, hold each direction >= 2.0s)."
+                    )
+
+                _log(
+                    f"[Reframe] Sending {seg.id} chunk {c_idx}/{n_chunks} "
+                    f"[{chunk_start_rel:.2f}–{chunk_end_rel:.2f}s] images={[p.name for p in image_paths]}"
+                )
+                if n_chunks > 1 and on_progress:
+                    on_progress(
+                        f"Reframing {group_id} ({pos}/{len(target_segments)}): "
+                        f"{seg.id} chunk {c_idx}/{n_chunks} ({chunk_start_rel:.1f}–{chunk_end_rel:.1f}s)…"
+                    )
+
+                chunk_kfs: list[ReframeKeyframe] = []
+                chunk_reasoning = ""
+                retry_feedback = ""
+
+                for attempt in range(1, MAX_YAW_REFRAME_ATTEMPTS + 1):
+                    prompt = prompt_tpl.substitute(
+                        group_id=group_id,
+                        location=location or "(unspecified)",
+                        group_storyline=group_storyline or "(none)",
+                        section_order=str(idx),
+                        total_sections=str(total_in_group),
+                        segment_id=seg.id if n_chunks == 1 else f"{seg.id} (chunk {c_idx}/{n_chunks})",
+                        clip_id=seg.clip_id,
+                        duration_sec=f"{(dur if n_chunks == 1 else chunk_dur):.2f}",
+                        in_sec=f"{(seg.in_sec if n_chunks == 1 else chunk_in_sec):.2f}",
+                        out_sec=f"{(seg.out_sec if n_chunks == 1 else chunk_out_sec):.2f}",
+                        beat=seg.beat or "(none)",
+                        transcript_cue=seg.transcript_cue or "(no dialog)",
+                        image_description=img_desc,
+                        max_keyframes=str(chunk_max_kfs),
+                        retry_feedback=f"{prev_kf_context}{retry_feedback}",
+                    )
+                    try:
+                        result = llm_service.generate_json(prompt, image_paths, GROUP_REFRAME_SCHEMA)
+                    except Exception as exc:
+                        err = (
+                            f"{seg.id} (chunk {c_idx}/{n_chunks}): VLLM call failed on attempt "
+                            f"{attempt}/{MAX_YAW_REFRAME_ATTEMPTS} ({exc})"
+                        )
+                        summary["errors"].append(err)
+                        _log(f"[Reframe] ERROR {err}")
+                        call_failed = True
+                        break
+
+                    local_kfs = _sanitize_keyframes(result.get("keyframes"), dur if n_chunks == 1 else chunk_dur)
+                    chunk_reasoning = str(result.get("reasoning") or "").strip()
+                    if not local_kfs:
+                        fallback_src = merged_kfs[-1] if merged_kfs else None
+                        local_kfs = [
+                            ReframeKeyframe(
+                                t_sec=0.0,
+                                yaw=fallback_src.yaw if fallback_src else seg.yaw,
+                                pitch=fallback_src.pitch if fallback_src else seg.pitch,
+                                fov=fallback_src.fov if fallback_src else seg.fov,
+                                roll=0.0,
+                            )
+                        ]
+
+                    if n_chunks == 1:
+                        chunk_kfs = local_kfs
+                        val_kfs = chunk_kfs
+                    else:
+                        chunk_kfs = [
+                            ReframeKeyframe(
+                                t_sec=round(max(0.0, min(dur, chunk_start_rel + kf.t_sec)), 3),
+                                yaw=kf.yaw,
+                                pitch=kf.pitch,
+                                fov=kf.fov,
+                                roll=kf.roll,
+                            )
+                            for kf in local_kfs
+                        ]
+                        val_kfs = ([merged_kfs[-1]] + chunk_kfs) if merged_kfs else chunk_kfs
+
+                    chunk_yaw_reasons, _ = validate_yaw_transitions(val_kfs)
+                    if not chunk_yaw_reasons:
+                        if attempt > 1:
+                            _log(
+                                f"[Reframe] {seg.id} chunk {c_idx}/{n_chunks} passed yaw constraints "
+                                f"on retry attempt {attempt}/{MAX_YAW_REFRAME_ATTEMPTS}"
+                            )
+                        break
+
+                    reason_block = "\n".join(f"- {r}" for r in chunk_yaw_reasons)
+                    if attempt < MAX_YAW_REFRAME_ATTEMPTS:
+                        _log(
+                            f"[Reframe] REJECTED {seg.id} chunk {c_idx}/{n_chunks} attempt "
+                            f"{attempt}/{MAX_YAW_REFRAME_ATTEMPTS} ({len(chunk_yaw_reasons)} yaw violation(s)): "
+                            f"{chunk_yaw_reasons}"
+                        )
+                        prev_kfs_text = [k.to_dict() for k in local_kfs]
+                        retry_feedback = (
+                            "\n\nPREVIOUS ATTEMPT REJECTED — please try again and fix ALL of the following issues:\n"
+                            f"{reason_block}\n"
+                            f"Previous rejected keyframes: {prev_kfs_text}\n"
+                            "Use fewer yaw changes, hold angles for at least 2.0 s, and keep yaw speed <= 60 deg/s."
+                        )
+                        if on_progress:
+                            on_progress(
+                                f"Retrying reframe for {seg.id} chunk {c_idx}/{n_chunks} "
+                                f"(yaw swing rejected, attempt {attempt + 1}/{MAX_YAW_REFRAME_ATTEMPTS})…"
+                            )
+                    else:
+                        _log(
+                            f"[Reframe] WARN {seg.id} chunk {c_idx}/{n_chunks} still violates yaw constraints "
+                            f"after {MAX_YAW_REFRAME_ATTEMPTS} tries; accepting with warning: {chunk_yaw_reasons}"
+                        )
+
+                if call_failed:
+                    break
+
+                for kf in chunk_kfs:
+                    if merged_kfs and abs(kf.t_sec - merged_kfs[-1].t_sec) < 0.05:
+                        merged_kfs[-1] = kf
+                    else:
+                        merged_kfs.append(kf)
+
+                if chunk_reasoning:
+                    if n_chunks == 1:
+                        reasoning_parts.append(chunk_reasoning)
+                    else:
+                        reasoning_parts.append(f"[{chunk_start_rel:.1f}-{chunk_end_rel:.1f}s] {chunk_reasoning}")
+
+                if c_idx < n_chunks:
+                    temp_seg = EDLSegment(
+                        id=f"{seg.id}_c{c_idx:02d}",
+                        clip_id=seg.clip_id,
+                        source_path=seg.source_path,
+                        beat=seg.beat,
+                        in_sec=float(seg.in_sec),
+                        out_sec=float(seg.in_sec) + chunk_end_rel,
+                        fps=seg.fps,
+                        yaw=merged_kfs[0].yaw,
+                        pitch=merged_kfs[0].pitch,
+                        roll=merged_kfs[0].roll,
+                        fov=merged_kfs[0].fov,
+                        stab=STAB_MODE,
+                        is_360=True,
+                        keyframes=list(merged_kfs),
+                    )
+                    try:
+                        chunk_ref_path = build_prev_reframe_reference_sheet(
+                            clip,
+                            fps,
+                            frame_count,
+                            temp_seg,
+                            target_dir,
+                            f"{file_prefix}_c{c_idx:02d}",
+                        )
+                        chunk_prev_ref = chunk_ref_path
+                        chunk_prev_label = f"{seg.id} chunk {c_idx}/{n_chunks}"
+                        summary["saved_refs"].append(str(chunk_ref_path))
+                        _log(
+                            f"[Reframe] Saved intra-section continuity strip for {seg.id} "
+                            f"chunk {c_idx}/{n_chunks}: {chunk_ref_path.name}"
+                        )
+                    except Exception as exc:
+                        _log(
+                            f"[Reframe] WARN failed to render intra-section continuity strip "
+                            f"for {seg.id} chunk {c_idx}/{n_chunks}: {exc}"
+                        )
+                        chunk_prev_ref = None
 
             if call_failed:
                 continue
+
+            kfs = merged_kfs or [ReframeKeyframe(t_sec=0.0, yaw=seg.yaw, pitch=seg.pitch, fov=seg.fov, roll=0.0)]
+            reasoning = " | ".join(reasoning_parts).strip()
+            yaw_reasons, yaw_kf_warnings = validate_yaw_transitions(kfs)
+            if yaw_reasons:
+                for kf_idx, msgs in yaw_kf_warnings.items():
+                    if 0 <= kf_idx < len(kfs):
+                        kfs[kf_idx].warning = " | ".join(msgs)
+                summary["sections_with_yaw_warnings"] += 1
 
             seg.stab = STAB_MODE
             seg.keyframes = kfs
